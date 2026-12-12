@@ -60,6 +60,9 @@ func Serialize(strs ...any) (*bytes.Buffer, error) {
 		switch serializable_str := str.(type) {
 		case string:
 			strlen := uint32(len(serializable_str))
+			if strlen > 84 {
+				strlen = 84
+			}
 			err := binary.Write(b, binary.LittleEndian, strlen)
 			if err != nil {
 				return nil, fmt.Errorf("problem writing string header: %w", err)
@@ -102,7 +105,7 @@ func Pack(w io.Writer, data any) (int, error) {
 	case Serializable:
 		n, err := w.Write(d.Bytes())
 		if err != nil {
-			return 0, nil
+			return 0, fmt.Errorf("failed to serialize: %w", err)
 		}
 		return n, nil
 	}

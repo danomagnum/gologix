@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net"
@@ -140,7 +141,7 @@ func (srv *Server) serveTCP() error {
 		go func() {
 			err := h.serve(srv)
 			if err != nil {
-				srv.Logger.Warn("Error on connection %v. %v", h.conn.RemoteAddr().String(), err)
+				srv.Logger.Warn("Error on connection", "address", h.conn.RemoteAddr().String(), "err", err)
 			}
 		}()
 	}
@@ -446,16 +447,15 @@ func (h *serverTCPHandler) connectedGetAttributeAll(items []CIPItem) error {
 // connectedSymbolList handles CIP Symbol Object (Class 0x6B) service 0x55
 // Get_Instance_Attribute_List on a Class 3 connection. This is the
 // service every Logix client uses to enumerate tags by name (FactoryTalk
-// View Tag Browser, pycomm3 .tags discovery, Studio 5000 import). The
-// request layout we accept:
+// View Tag Browser, pycomm3 .tags discovery, gologix ListAllTags). The
+// request layout:
 //
 //	[seq u16] [service 0x55 byte] [path size u8]
-//	[path bytes: 0x20 0x6b 0x25 0x00 <start_instance u16>]
-//	[num_attrs u16] [attr u16] ... (typically 2: Symbol Name + Symbol Type)
+//	[path bytes: 0x20 0x6b 0x24|0x25 <start_instance>]
+//	[num_attrs u16] [attr u16] ...
 //
-// The response is a list of {InstanceID u32, NameLen u16, Name bytes, Type u16}
-// triplets — the standard Logix wire format that pycomm3.LogixDriver
-// expects in its _get_symbols_from_controller() loop.
+// The reply is one {InstanceID u32, <requested attributes in order>} entry
+// per tag, paged with PartialTransfer status - see symbolListReply.
 func (h *serverTCPHandler) connectedSymbolList(items []CIPItem) error {
 	items[0].Reset()
 	var connID uint32
@@ -466,23 +466,21 @@ func (h *serverTCPHandler) connectedSymbolList(items []CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("symbol list: conn lookup: %w", err)
 	}
-	provider, err := h.server.Router.Resolve(conn.Path)
+
+	items[1].Reset()
+	item := items[1]
+	if _, err := item.Uint16(); err != nil {
+		return fmt.Errorf("symbol list: read seq: %w", err)
+	}
+	if _, err := item.Byte(); err != nil {
+		return fmt.Errorf("symbol list: read service byte: %w", err)
+	}
+	req, err := readSymbolListRequest(&item)
 	if err != nil {
-		return fmt.Errorf("symbol list: provider lookup: %w", err)
+		return err
 	}
-
-	// Type-assert to the optional TagLister interface. A provider that
-	// doesn't implement it can still serve point reads/writes but will
-	// look empty in the Tag Browser — same behaviour as a Logix
-	// controller whose tags are flagged ExternalAccess=None.
-	lister, ok := provider.(TagLister)
-	if !ok {
-		h.server.Logger.Warn("symbol list: provider does not implement TagLister; returning empty list")
-		return h.sendUnitDataReplyWithPayload(CIPService_GetInstanceAttributeList, nil)
-	}
-
-	payload := buildSymbolObjectInstanceListResponse(lister.TagList(), 0)
-	return h.sendUnitDataReplyWithPayload(CIPService_GetInstanceAttributeList, payload)
+	payload, status := h.symbolListReply(req, conn.Path)
+	return h.sendUnitDataStatusReply(CIPService_GetInstanceAttributeList, status, payload)
 }
 
 // sendUnitDataReplyWithPayload is sendUnitDataReply with an additional
@@ -490,12 +488,19 @@ func (h *serverTCPHandler) connectedSymbolList(items []CIPItem) error {
 // the connected Get_Attributes_All handler to ship the Identity /
 // Program Object attribute bytes back to the client.
 func (h *serverTCPHandler) sendUnitDataReplyWithPayload(s CIPService, payload []byte) error {
+	return h.sendUnitDataStatusReply(s, CIPStatus_OK, payload)
+}
+
+// sendUnitDataStatusReply is sendUnitDataReplyWithPayload with a general
+// status, for replies such as PartialTransfer that carry both.
+func (h *serverTCPHandler) sendUnitDataStatusReply(s CIPService, status CIPStatus, payload []byte) error {
 	items := make([]CIPItem, 2)
 	items[0] = newItem(cipItem_ConnectionAddress, h.TOConnectionID)
 	items[1] = newItem(cipItem_ConnectedData, nil)
 	resp := msgWriteResultHeader{
 		SequenceCount: h.UnitDataSequencer,
 		Service:       s.AsResponse(),
+		Status:        status,
 	}
 	if err := items[1].Serialize(resp); err != nil {
 		return fmt.Errorf("serialize connected reply header: %w", err)
@@ -569,17 +574,53 @@ func (h *serverTCPHandler) forwardClose(i CIPItem) error {
 		return fmt.Errorf("problem parsing forward close %w", err)
 	}
 	h.server.Logger.Info("Closing connection", "serial", fwd_close.ConnectionSerialNumber)
-	err = h.server.ConnMgr.CloseByID(fwd_close.ConnectionSerialNumber)
-	if err != nil {
-		return fmt.Errorf("couldn't close open connection with ID %v. %v", fwd_close.ConnectionSerialNumber, err)
-	}
 
-	path := make([]byte, fwd_close.PathSize*2)
-	err = i.DeSerialize(&path)
-	if err != nil {
-		return fmt.Errorf("problem parsing forward close path %w", err)
+	// The originator waits for this reply, so answer even when the connection is unknown.
+	reply := msgEIPForwardCloseReply{
+		ConnectionSerialNumber: fwd_close.ConnectionSerialNumber,
+		VendorID:               fwd_close.VendorID,
+		OriginatorSerialNumber: fwd_close.OriginatorSerialNumber,
 	}
-	return nil
+	if err := h.server.ConnMgr.CloseByID(fwd_close.ConnectionSerialNumber); err != nil {
+		h.server.Logger.Warn("forward close for unknown connection", "serial", fwd_close.ConnectionSerialNumber, "error", err)
+		hdr := msgUnconnWriteResultHeader{
+			Service:        CIPService_ForwardClose.AsResponse(),
+			Status:         CIPStatus_ConnectionFailure,
+			StatusExtended: 1, // one word of extended status follows
+		}
+		return h.sendUnconnectedRaw(hdr, uint16(0x0107), reply) // 0x0107: connection not found
+	}
+	return h.sendUnconnectedRaw(msgUnconnWriteResultHeader{Service: CIPService_ForwardClose.AsResponse()}, reply)
+}
+
+// msgEIPForwardCloseReply is the service data of a Forward_Close reply. The
+// last two bytes are the application reply size and a reserved byte on
+// success, or the remaining path size and a reserved byte on failure; both
+// are zero here.
+type msgEIPForwardCloseReply struct {
+	ConnectionSerialNumber uint16
+	VendorID               uint16
+	OriginatorSerialNumber uint32
+	ReplySize              byte
+	Reserved               byte
+}
+
+// sendUnconnectedRaw sends an unconnected (SendRRData) reply made of the given
+// parts in order, starting with the reply header.
+func (h *serverTCPHandler) sendUnconnectedRaw(parts ...any) error {
+	items := make([]CIPItem, 2)
+	items[0] = newItem(cipItem_Null, nil)
+	items[1] = newItem(cipItem_UnconnectedData, nil)
+	for _, p := range parts {
+		if err := items[1].Serialize(p); err != nil {
+			return fmt.Errorf("problem serializing unconnected reply: %w", err)
+		}
+	}
+	itemData, err := serializeItems(items)
+	if err != nil {
+		return fmt.Errorf("could not serialize items: %w", err)
+	}
+	return h.send(cipCommandSendRRData, itemData)
 }
 
 // in this message T is for target and O is for originator so
@@ -974,14 +1015,20 @@ type listServicesReply struct {
 }
 
 func (h *serverTCPHandler) sendListServicesData(hdr eipHeader) error {
-	// on a list services request there is no more data to read.
+	// a list services request carries no data, but drain anything a peer sent so the stream stays aligned.
+	if hdr.Length > 0 {
+		if _, err := io.CopyN(io.Discard, h.conn, int64(hdr.Length)); err != nil {
+			return fmt.Errorf("problem draining list services request: %w", err)
+		}
+	}
 	response := listServicesReply{
 		Count:    1,
 		TypeCode: 0x0100,
-		Length:   10,
+		// item length covers Version, CapFlags and the 16 byte Name.
+		Length:   20,
 		Version:  1,
 		CapFlags: ServiceCapabilityFlag_CipEncapsulation | ServiceCapabilityFlag_SupportsClass1UDP,
-		Name:     [16]byte{'C', 'o', 'm', 'm', 'u', 'n', 'i', 'c', 'a', 't', 'i', 'o', 'n', 's', ' ', ' '},
 	}
-	return h.send(cipCommandSendRRData, response)
+	copy(response.Name[:], "Communications")
+	return h.send(cipCommandListServices, response)
 }

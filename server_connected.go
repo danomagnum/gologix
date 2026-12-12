@@ -536,7 +536,6 @@ func (h *serverTCPHandler) connectedGetAttr(items []CIPItem) error {
 }
 
 func (h *serverTCPHandler) getAttrSingle(connection *serverConnection, item CIPItem) error {
-
 	var seq uint16
 	err := item.DeSerialize(&seq)
 	if err != nil {
@@ -548,42 +547,12 @@ func (h *serverTCPHandler) getAttrSingle(connection *serverConnection, item CIPI
 		return fmt.Errorf("couldn't read cmd type: %w", err)
 	}
 
-	path_size, err := item.Byte()
+	payload, status, err := h.getAttrSingleReply(&item)
 	if err != nil {
-		return fmt.Errorf("couldn't read data len: %w", err)
+		return err
 	}
-
-	if path_size != 3 {
-		return fmt.Errorf("currently only support getattrsingle path size of 3. got %d", path_size)
+	if status != CIPStatus_OK {
+		return h.sendConnectedError(CIPService_GetAttributeSingle, seq, connection.TO, status, 0)
 	}
-
-	var cls CIPClass
-	err = cls.Read(&item)
-	if err != nil {
-		return fmt.Errorf("could not read class: %w", err)
-	}
-
-	var inst CIPInstance
-	err = inst.Read(&item)
-	if err != nil {
-		return fmt.Errorf("could not read instance: %w", err)
-	}
-
-	if cls != 1 || inst != 1 {
-		return fmt.Errorf("only support class 1 instance 1 so far. got %d:%d", cls, inst)
-	}
-
-	var attr CIPAttribute
-	err = attr.Read(&item)
-	if err != nil {
-		return fmt.Errorf("could not read attribute ID: %w", err)
-	}
-
-	result, ok := h.server.Attributes[attr]
-	if !ok {
-		return fmt.Errorf("bad attribute %d", attr)
-	}
-
-	return h.sendConnectedReply(CIPService_FragRead, seq, connection.TO, result)
-
+	return h.sendConnectedReply(CIPService_GetAttributeSingle, seq, connection.TO, payload...)
 }

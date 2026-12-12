@@ -256,17 +256,23 @@ func (p *MapTagProvider) TagList() []ServerTagInfo {
 	}
 	tags := make([]ServerTagInfo, 0, len(p.Data))
 	for name, val := range p.Data {
-		typ, _ := GoVarToCIPType(val)
-		tags = append(tags, ServerTagInfo{Name: name, Type: typ})
+		typ, n := GoVarToCIPType(val)
+		info := ServerTagInfo{Name: name, Type: typ}
+		if reflect.ValueOf(val).Kind() == reflect.Slice {
+			info.Dimensions = []int{n}
+		}
+		tags = append(tags, info)
 	}
 	return tags
 }
 
 // ServerTagInfo is the minimum metadata the server needs to render a Symbol Object
-// instance: the user-visible tag name and the wire-level CIP type code.
+// instance: the user-visible tag name, the wire-level CIP type code and, for
+// arrays, up to three dimensions (nil or empty for a scalar).
 type ServerTagInfo struct {
-	Name string
-	Type CIPType
+	Name       string
+	Type       CIPType
+	Dimensions []int
 }
 
 // TagLister is an optional interface a CIPEndpoint can implement to expose
