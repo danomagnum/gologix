@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"sort"
 	"io"
+	"sort"
 )
 
 func (h *serverTCPHandler) unconnectedData(item CIPItem) error {
