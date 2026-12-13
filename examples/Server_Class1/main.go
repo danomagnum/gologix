@@ -3,14 +3,13 @@
 //
 // I think multiple readers should work.  Multiple writers would also appear to work but they would step on each other.
 //
-// You should create your own class that fulfills the TagProvider interface with the IORead and IOWrite methods completed where you handle the
+// You should create your own class that fulfills the IOHandler interface with the IORead and IOWrite methods completed where you handle the
 // serializing and deserializing of data properly.
 //
-// I think you should be able to have class 3 tag providers AND class 1 tag providers at the same time for the same path, BUT you'll have to
-// combine their logic into a single class since the router will resolve all messages to the same place.  For this reason it might be easiest
-// to keep class 3 tag providers and class 1 tag providers segregated to different "slots" on the "backplane"
+// A path can have both a class 3 TagProvider and a class 1 IOHandler, and they can be separate objects. Use
+// r.HandleTags and r.HandleIO to register each one, or r.Handle to register one object in every role it implements.
 //
-// Note that you won't be able to have multiple servers on a single computer.  They bind to the EIP ports on TCP and UDP so you'll need
+// Note that in many cases you won't be able to have multiple servers on a single computer.  They bind to the EIP ports on TCP and UDP so you'll need
 // to multiplex multiple connections through one program.
 //
 // In the current inarnation of this server it doesn't matter what assembly instance IDs you select in the controller, although you could create your own
@@ -44,7 +43,7 @@ func main() {
 	////////////////////////////////////////////////////
 	// First we set up the tag providers.
 	//
-	// Each one will have a path and an object that fulfills the gologix.TagProvider interface
+	// Each one will have a path and an object that fulfills the gologix.IOHandler interface
 	// We set those up and then pass them to the Router object.
 	// here we're using the build in io tag provider which just has 10 bytes of inputs and 10 bytes of outputs
 	//

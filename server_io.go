@@ -2,12 +2,11 @@ package gologix
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"sync"
 )
 
-// this type satisfies the TagProvider interface to provide class 1 IO support
+// this type satisfies the IOHandler interface to provide class 1 IO support
 // It has to be defined with an input and output struct that consist of only GoLogixTypes
 // It will then serialize the input data and send it to the PLC at the requested rate.
 // When the PLC sends an IO output message, that gets deserialized into the output structure.
@@ -74,14 +73,6 @@ func (p *IOProvider[Tin, Tout]) IOWrite(items []CIPItem) error {
 	}
 
 	return nil
-}
-
-func (p *IOProvider[Tin, Tout]) TagRead(tag string, qty int16) (any, error) {
-	return 0, errors.New("not implemented")
-}
-
-func (p *IOProvider[Tin, Tout]) TagWrite(tag string, value any) error {
-	return errors.New("not implemented")
 }
 
 // returns the most udpated copy of the output data
