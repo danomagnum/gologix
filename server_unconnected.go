@@ -467,13 +467,13 @@ func (h *serverTCPHandler) unconnectedServiceWrite(item CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("error getting reserved byte. %w", err)
 	}
-	tag, err := getTagFromPath(&item)
+	ref, err := readTagRef(&item)
 	if err != nil {
 		return fmt.Errorf("couldn't parse path. %w", err)
 	}
 	results, err := parseWriteValues(&item)
 	if err != nil {
-		return fmt.Errorf("problem parsing write values for tag %s: %w", tag, err)
+		return fmt.Errorf("problem parsing write values for tag %v: %w", ref, err)
 	}
 	qty := uint16(len(results))
 	var path_size uint16
@@ -489,9 +489,14 @@ func (h *serverTCPHandler) unconnectedServiceWrite(item CIPItem) error {
 
 	provider, err := h.server.Router.Resolve(path)
 	if err != nil {
-		return fmt.Errorf("problem finding tag provider for %v. %w", path, err)
+		h.server.Logger.Warn("write: unknown route", "path", path, "error", err)
+		return h.sendUnconnectedErrorReply(CIPService_Write, CIPStatus_PathDestinationUnknown)
 	}
 	p := provider
+	tag, ok := ref.resolve(p)
+	if !ok {
+		return h.sendUnconnectedErrorReply(CIPService_Write, CIPStatus_PathDestinationUnknown)
+	}
 	if qty > 1 {
 		err = p.TagWrite(tag, results)
 		if err != nil {
@@ -708,13 +713,19 @@ func (h *serverTCPHandler) resolveSymbolicTagFromCustomClass(instance uint16) (s
 	if err != nil {
 		return "", false
 	}
+	return symbolInstanceName(provider, uint32(instance))
+}
+
+// symbolInstanceName maps a Symbol Object instance to its tag name using the
+// same numbering as buildSymbolObjectInstanceListResponse.
+func symbolInstanceName(provider CIPEndpoint, instance uint32) (string, bool) {
 	lister, ok := provider.(TagLister)
 	if !ok {
 		return "", false
 	}
 	tags := lister.TagList()
 	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
-	if instance == 0 || int(instance) > len(tags) {
+	if instance == 0 || uint64(instance) > uint64(len(tags)) {
 		return "", false
 	}
 	return tags[instance-1].Name, true
@@ -726,7 +737,7 @@ func (h *serverTCPHandler) unconnectedServiceRead(item CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("error getting reserved byte. %w", err)
 	}
-	tag, err := getTagFromPath(&item)
+	ref, err := readTagRef(&item)
 	if err != nil {
 		return fmt.Errorf("couldn't parse path. %w", err)
 	}
@@ -745,13 +756,18 @@ func (h *serverTCPHandler) unconnectedServiceRead(item CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("couldn't get path. %w", err)
 	}
-	h.server.Logger.Debug("read", "tag", tag, "path", path, "qty", qty)
+	h.server.Logger.Debug("read", "tag", ref, "path", path, "qty", qty)
 
 	provider, err := h.server.Router.Resolve(path)
 	if err != nil {
-		return fmt.Errorf("problem finding tag provider for %v. %w", path, err)
+		h.server.Logger.Warn("read: unknown route", "path", path, "error", err)
+		return h.sendUnconnectedErrorReply(CIPService_Read, CIPStatus_PathDestinationUnknown)
 	}
 	p := provider
+	tag, ok := ref.resolve(p)
+	if !ok {
+		return h.sendUnconnectedErrorReply(CIPService_Read, CIPStatus_PathDestinationUnknown)
+	}
 	result, err := p.TagRead(tag, int16(qty))
 	if err != nil {
 		return fmt.Errorf("problem getting data from provider. %w", err)

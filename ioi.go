@@ -268,6 +268,54 @@ func getAsciiTagPart(item *CIPItem) (string, error) {
 	return tag_str, nil
 }
 func getTagFromPath(item *CIPItem) (string, error) {
+	return parseTagPath(item, false)
+}
+
+// tagRef is a tag path from a request. When bySymbol is set the tag is
+// addressed by Symbol Object (class 0x6B) instance and name holds only the
+// member/element suffix that follows it.
+type tagRef struct {
+	bySymbol bool
+	instance uint32
+	name     string
+}
+
+// readTagRef parses a tag path that starts with either a symbolic segment
+// or a Symbol Object class + instance.
+func readTagRef(item *CIPItem) (tagRef, error) {
+	start := item.Pos
+	var cls CIPClass
+	if err := cls.Read(item); err != nil || cls != CipObject_Symbol {
+		item.Pos = start
+		name, err := getTagFromPath(item)
+		return tagRef{name: name}, err
+	}
+	var inst CIPInstance
+	if err := inst.Read(item); err != nil {
+		return tagRef{}, fmt.Errorf("couldn't get symbol instance: %w", err)
+	}
+	suffix, err := parseTagPath(item, true)
+	if err != nil {
+		return tagRef{}, err
+	}
+	return tagRef{bySymbol: true, instance: uint32(inst), name: suffix}, nil
+}
+
+// resolve returns the full tag name, looking up a symbol instance on p.
+func (r tagRef) resolve(p CIPEndpoint) (string, bool) {
+	if !r.bySymbol {
+		return r.name, true
+	}
+	base, ok := symbolInstanceName(p, r.instance)
+	if !ok {
+		return "", false
+	}
+	return base + r.name, true
+}
+
+// parseTagPath reads symbolic, member and element segments. rooted means the
+// tag itself was already given (by symbol instance) so the result is a suffix.
+func parseTagPath(item *CIPItem, rooted bool) (string, error) {
 
 	tag_str := ""
 
@@ -286,7 +334,7 @@ morepath:
 		switch tag_path_type {
 		case 0x28:
 			// one byte index
-			if len(tag_str) == 0 {
+			if len(tag_str) == 0 && !rooted {
 				return "", fmt.Errorf("array index without preceding tag")
 			}
 			var array_index byte
@@ -294,14 +342,14 @@ morepath:
 			if err != nil {
 				return "", fmt.Errorf("couldn't get array index: %w", err)
 			}
-			if tag_str[len(tag_str)-1] == ']' {
+			if strings.HasSuffix(tag_str, "]") {
 				tag_str = fmt.Sprintf("%s,%d]", tag_str[:len(tag_str)-1], array_index)
 			} else {
 				tag_str = fmt.Sprintf("%s[%d]", tag_str, array_index)
 			}
 		case 0x29:
 			// two byte index
-			if len(tag_str) == 0 {
+			if len(tag_str) == 0 && !rooted {
 				return "", fmt.Errorf("array index without preceding tag")
 			}
 			var pad byte
@@ -314,7 +362,7 @@ morepath:
 			if err != nil {
 				return "", fmt.Errorf("couldn't get array index: %w", err)
 			}
-			if tag_str[len(tag_str)-1] == ']' {
+			if strings.HasSuffix(tag_str, "]") {
 				tag_str = fmt.Sprintf("%s,%d]", tag_str[:len(tag_str)-1], array_index)
 			} else {
 				tag_str = fmt.Sprintf("%s[%d]", tag_str, array_index)
@@ -325,7 +373,7 @@ morepath:
 			if err != nil {
 				return "", fmt.Errorf("problem in ascii tag part: %w", err)
 			}
-			if tag_str == "" {
+			if tag_str == "" && !rooted {
 				tag_str = s
 			} else {
 				tag_str = fmt.Sprintf("%s.%s", tag_str, s)

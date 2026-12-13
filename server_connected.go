@@ -14,17 +14,17 @@ func (h *serverTCPHandler) cipConnectedWrite(items []CIPItem) error {
 		return fmt.Errorf("problem deserializing item length %w", err)
 	}
 
-	tag, err := getTagFromPath(&item)
+	ref, err := readTagRef(&item)
 	if err != nil {
 		return fmt.Errorf("problem deserializing tag bytes %w", err)
 	}
 
 	results, err := parseWriteValues(&item)
 	if err != nil {
-		return fmt.Errorf("problem parsing write values for tag %s: %w", tag, err)
+		return fmt.Errorf("problem parsing write values for tag %v: %w", ref, err)
 	}
 	qty := uint16(len(results))
-	h.server.Logger.Debug("write", "tag", tag, "value", results)
+	h.server.Logger.Debug("write", "tag", ref, "value", results)
 
 	if items[0].Header.ID != cipItem_ConnectionAddress {
 		return fmt.Errorf("expected a connection address item in item 0. got %v", items[0].Header.ID)
@@ -44,6 +44,10 @@ func (h *serverTCPHandler) cipConnectedWrite(items []CIPItem) error {
 	p, err := h.server.Router.Resolve(conn.Path)
 	if err != nil {
 		return fmt.Errorf("problem finding tag provider for %v(%v). %w", connID, conn.Path, err)
+	}
+	tag, ok := ref.resolve(p)
+	if !ok {
+		return h.sendUnitDataErrorReply(CIPService_Write, CIPStatus_PathDestinationUnknown)
 	}
 	if qty > 1 {
 		err = p.TagWrite(tag, results)
@@ -134,16 +138,25 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 		}
 		_ = svcReqSize // don't need this yet.  It is in 16 bit words.
 
+		errReply := func(status CIPStatus) []byte {
+			return []byte{byte(svc.AsResponse()), 0x00, byte(status), 0x00}
+		}
+
 		switch svc {
 		case CIPService_FragRead,
 			CIPService_Read:
-			tagname, err := getTagFromPath(&item)
+			ref, err := readTagRef(&item)
 			if err != nil {
 				return fmt.Errorf("problem getting multiread tagname for item %d: %w", i, err)
 			}
 			qty, err := item.Uint16()
 			if err != nil {
 				return fmt.Errorf("error getting write qty: %w", err)
+			}
+			tagname, ok := ref.resolve(p)
+			if !ok {
+				results[i] = errReply(CIPStatus_PathDestinationUnknown)
+				continue
 			}
 
 			result, err := p.TagRead(tagname, int16(qty))
@@ -188,7 +201,7 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 		case CIPService_Write,
 			CIPService_FragWrite:
 
-			tag, err := getTagFromPath(&item)
+			ref, err := readTagRef(&item)
 			if err != nil {
 				return fmt.Errorf("problem deserializing tag bytes %w", err)
 			}
@@ -216,7 +229,12 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 					return fmt.Errorf("problem getting write element %d: %w", i, err)
 				}
 			}
-			h.server.Logger.Debug("Write", "tag", tag, "value", writeTags)
+			h.server.Logger.Debug("Write", "tag", ref, "value", writeTags)
+			tag, ok := ref.resolve(p)
+			if !ok {
+				results[i] = errReply(CIPStatus_PathDestinationUnknown)
+				continue
+			}
 
 			if qty > 1 {
 				err = p.TagWrite(tag, writeTags)
@@ -232,6 +250,34 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 
 			results[i] = []byte{byte(svc.AsResponse()), 0x00, 0x00, 0x00}
 
+		case CIPService_GetInstanceAttributeList:
+			item.Pos-- // these parsers read the path size byte themselves
+			req, err := readSymbolListRequest(&item)
+			if err != nil {
+				return fmt.Errorf("problem reading symbol list request for item %d: %w", i, err)
+			}
+			payload, status := h.symbolListReply(req, path)
+			results[i] = append(errReply(status), payload...)
+
+		case CIPService_GetAttributeSingle:
+			item.Pos--
+			payload, status, err := h.getAttrSingleReply(&item)
+			if err != nil {
+				return fmt.Errorf("problem reading get attribute single for item %d: %w", i, err)
+			}
+			if status != CIPStatus_OK {
+				results[i] = errReply(status)
+				continue
+			}
+			b, err := Serialize(payload...)
+			if err != nil {
+				return fmt.Errorf("problem serializing attribute for item %d: %w", i, err)
+			}
+			results[i] = append(errReply(CIPStatus_OK), b.Bytes()...)
+
+		default:
+			h.server.Logger.Warn("multi service: unsupported embedded service", "service", svc)
+			results[i] = errReply(CIPStatus_ServiceNotSupported)
 		}
 
 	}
@@ -287,7 +333,7 @@ func (h *serverTCPHandler) connectedRead(reqSvc CIPService, items []CIPItem) err
 		err2 := h.sendConnectedError(reqSvc, seq, connection.TO, CIPStatus_InvalidParameter, 0)
 		return fmt.Errorf("error getting path len: %w / %v", err, err2)
 	}
-	tag, err := getTagFromPath(&item)
+	ref, err := readTagRef(&item)
 	if err != nil {
 		err2 := h.sendConnectedError(reqSvc, seq, connection.TO, CIPStatus_InvalidParameter, 0)
 		return fmt.Errorf("couldn't parse path: %w / %v", err, err2)
@@ -307,6 +353,10 @@ func (h *serverTCPHandler) connectedRead(reqSvc CIPService, items []CIPItem) err
 		return fmt.Errorf("problem finding tag provider for %v. %w: %v", path, err, err2)
 	}
 	p := provider
+	tag, ok := ref.resolve(p)
+	if !ok {
+		return h.sendConnectedError(reqSvc, seq, connection.TO, CIPStatus_PathDestinationUnknown, 0)
+	}
 	result, err := p.TagRead(tag, int16(qty))
 	if err != nil {
 		err2 := h.sendConnectedError(reqSvc, seq, connection.TO, CIPStatus_InvalidMemberID, 0)
