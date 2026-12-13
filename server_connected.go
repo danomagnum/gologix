@@ -41,7 +41,7 @@ func (h *serverTCPHandler) cipConnectedWrite(items []CIPItem) error {
 		return fmt.Errorf("no server handler for %v. %w", connID, err)
 	}
 
-	p, err := h.server.Router.Resolve(conn.Path)
+	p, err := h.server.Router.ResolveTags(conn.Path)
 	if err != nil {
 		return fmt.Errorf("problem finding tag provider for %v(%v). %w", connID, conn.Path, err)
 	}
@@ -80,7 +80,7 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 
 	path := connection.Path
 
-	provider, err := h.server.Router.Resolve(path)
+	provider, err := h.server.Router.ResolveTags(path)
 	if err != nil {
 		return fmt.Errorf("problem finding tag provider for %v. %w", path, err)
 	}
@@ -261,19 +261,31 @@ func (h *serverTCPHandler) connectedMulti(items []CIPItem) error {
 
 		case CIPService_GetAttributeSingle:
 			item.Pos--
-			payload, status, err := h.getAttrSingleReply(&item)
+			payload, status, err := h.getAttrSingleReply(&item, path)
 			if err != nil {
 				return fmt.Errorf("problem reading get attribute single for item %d: %w", i, err)
 			}
-			if status != CIPStatus_OK {
-				results[i] = errReply(status)
-				continue
-			}
-			b, err := Serialize(payload...)
+			results[i] = append(errReply(status), payload...)
+
+		case CIPService_SetAttributeSingle:
+			item.Pos--
+			ap, status, err := readAttrPath(&item)
 			if err != nil {
-				return fmt.Errorf("problem serializing attribute for item %d: %w", i, err)
+				return fmt.Errorf("problem reading set attribute single for item %d: %w", i, err)
 			}
-			results[i] = append(errReply(CIPStatus_OK), b.Bytes()...)
+			// the value runs to the start of the next embedded request
+			end := len(item.Data)
+			if i+1 < len(offsets) {
+				end = int(offsets[i+1]) + 8
+			}
+			if status == CIPStatus_OK {
+				if end < item.Pos || end > len(item.Data) {
+					status = CIPStatus_NotEnoughData
+				} else {
+					status = h.setAttribute(path, ap, item.Data[item.Pos:end])
+				}
+			}
+			results[i] = errReply(status)
 
 		default:
 			h.server.Logger.Warn("multi service: unsupported embedded service", "service", svc)
@@ -347,7 +359,7 @@ func (h *serverTCPHandler) connectedRead(reqSvc CIPService, items []CIPItem) err
 
 	path := connection.Path
 
-	provider, err := h.server.Router.Resolve(path)
+	provider, err := h.server.Router.ResolveTags(path)
 	if err != nil {
 		err2 := h.sendConnectedError(reqSvc, seq, connection.TO, CIPStatus_PathDestinationUnknown, 0)
 		return fmt.Errorf("problem finding tag provider for %v. %w: %v", path, err, err2)
@@ -569,20 +581,52 @@ func (h *serverTCPHandler) sendConnectedError(s CIPService, seq uint16, connID u
 }
 
 func (h *serverTCPHandler) connectedGetAttr(items []CIPItem) error {
+	connection, err := h.connectionFor(items)
+	if err != nil {
+		return err
+	}
+	items[1].Reset()
+	return h.getAttrSingle(connection, items[1])
+}
+
+func (h *serverTCPHandler) connectionFor(items []CIPItem) (*serverConnection, error) {
 	items[0].Reset()
 	var connID uint32
-	err := items[0].DeSerialize(&connID)
-	if err != nil {
-		return fmt.Errorf("couldn't get connection ID from item 0: %w", err)
+	if err := items[0].DeSerialize(&connID); err != nil {
+		return nil, fmt.Errorf("couldn't get connection ID from item 0: %w", err)
 	}
 	connection, err := h.server.ConnMgr.GetByOT(connID)
 	if err != nil {
-		return fmt.Errorf("couldn't get connection with ID %v: %w", connID, err)
+		return nil, fmt.Errorf("couldn't get connection with ID %v: %w", connID, err)
 	}
+	return connection, nil
+}
 
+func (h *serverTCPHandler) connectedSetAttr(items []CIPItem) error {
+	connection, err := h.connectionFor(items)
+	if err != nil {
+		return err
+	}
 	items[1].Reset()
-	return h.getAttrSingle(connection, items[1])
-
+	item := items[1]
+	var seq uint16
+	if err := item.DeSerialize(&seq); err != nil {
+		return fmt.Errorf("error getting sequence ID: %w", err)
+	}
+	if _, err := item.Byte(); err != nil {
+		return fmt.Errorf("couldn't read service: %w", err)
+	}
+	p, status, err := readAttrPath(&item)
+	if err != nil {
+		return err
+	}
+	if status == CIPStatus_OK {
+		status = h.setAttribute(connection.Path, p, item.Data[item.Pos:])
+	}
+	if status != CIPStatus_OK {
+		return h.sendConnectedError(CIPService_SetAttributeSingle, seq, connection.TO, status, 0)
+	}
+	return h.sendConnectedReply(CIPService_SetAttributeSingle, seq, connection.TO)
 }
 
 func (h *serverTCPHandler) getAttrSingle(connection *serverConnection, item CIPItem) error {
@@ -597,12 +641,12 @@ func (h *serverTCPHandler) getAttrSingle(connection *serverConnection, item CIPI
 		return fmt.Errorf("couldn't read cmd type: %w", err)
 	}
 
-	payload, status, err := h.getAttrSingleReply(&item)
+	payload, status, err := h.getAttrSingleReply(&item, connection.Path)
 	if err != nil {
 		return err
 	}
 	if status != CIPStatus_OK {
 		return h.sendConnectedError(CIPService_GetAttributeSingle, seq, connection.TO, status, 0)
 	}
-	return h.sendConnectedReply(CIPService_GetAttributeSingle, seq, connection.TO, payload...)
+	return h.sendConnectedReply(CIPService_GetAttributeSingle, seq, connection.TO, payload)
 }

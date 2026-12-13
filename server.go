@@ -202,9 +202,9 @@ func (srv *Server) serveUDP() error {
 				continue
 			}
 
-			tp, err := srv.Router.Resolve(h.Path)
+			tp, err := srv.Router.ResolveIO(h.Path)
 			if err != nil {
-				srv.Logger.Debug("couldn't find tag provider to handle IO message", "connection", io_info.ConnectionID, "path", h.Path)
+				srv.Logger.Debug("couldn't find IO handler for IO message", "connection", io_info.ConnectionID, "path", h.Path)
 				continue
 			}
 			err = tp.IOWrite(items)
@@ -329,6 +329,11 @@ func (h *serverTCPHandler) sendUnitData(hdr eipHeader) error {
 		err = h.connectedGetAttr(items)
 		if err != nil {
 			return fmt.Errorf("problem handling getAttrSingle %w", err)
+		}
+	case CIPService_SetAttributeSingle:
+		err = h.connectedSetAttr(items)
+		if err != nil {
+			return fmt.Errorf("problem handling setAttrSingle %w", err)
 		}
 	case CIPService_GetAttributeAll:
 		// pycomm3.LogixDriver.get_plc_name() and similar clients probe
@@ -605,6 +610,25 @@ type msgEIPForwardCloseReply struct {
 	Reserved               byte
 }
 
+// Connection Manager extended status for a connection path the target can't serve.
+const fwdOpenExtStatus_InvalidPathSegment uint16 = 0x0315
+
+// sendForwardOpenFailure rejects a Forward Open. The failure body has the same
+// layout as a Forward Close reply.
+func (h *serverTCPHandler) sendForwardOpenFailure(svc CIPService, serial, vendor uint16, origSerial uint32, extStatus uint16) error {
+	hdr := msgUnconnWriteResultHeader{
+		Service:        svc.AsResponse(),
+		Status:         CIPStatus_ConnectionFailure,
+		StatusExtended: 1, // one word of extended status follows
+	}
+	body := msgEIPForwardCloseReply{
+		ConnectionSerialNumber: serial,
+		VendorID:               vendor,
+		OriginatorSerialNumber: origSerial,
+	}
+	return h.sendUnconnectedRaw(hdr, extStatus, body)
+}
+
 // sendUnconnectedRaw sends an unconnected (SendRRData) reply made of the given
 // parts in order, starting with the reply header.
 func (h *serverTCPHandler) sendUnconnectedRaw(parts ...any) error {
@@ -784,6 +808,16 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 	h.server.Logger.Debug("forward open msg", "open", fwd_open, "path", fwd_path)
 	path := fwd_path[:2]
 
+	var ioh IOHandler
+	if fwd_open.TransportTrigger == 1 {
+		// this is a cyclic IO connection
+		ioh, err = h.server.Router.ResolveIO(path)
+		if err != nil {
+			h.server.Logger.Warn("forward open: no IO handler", "path", path)
+			return h.sendForwardOpenFailure(fwd_open.Service, fwd_open.ConnectionSerialNumber, fwd_open.VendorID, fwd_open.OriginatorSerialNumber, fwdOpenExtStatus_InvalidPathSegment)
+		}
+	}
+
 	//preItem := msgPreItemData{Handle: 0, Timeout: 0}
 	items := make([]CIPItem, 2)
 	items[0] = CIPItem{Header: cipItemHeader{ID: cipItem_Null}}
@@ -841,19 +875,14 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 
 	h.server.ConnMgr.Add(cipConnection)
 
-	if fwd_open.TransportTrigger == 1 {
-		// this is a cyclic IO connection
-		tp, err := h.server.Router.Resolve(path)
-		if err != nil {
-			return fmt.Errorf("no tag provider for path %v", path)
-		}
-		go h.ioConnection(fwd_open, tp, cipConnection)
+	if ioh != nil {
+		go h.ioConnection(fwd_open, ioh, cipConnection)
 	}
 
 	return nil
 }
 
-func (h *serverTCPHandler) ioConnection(fwd_open msgEIPForwardOpen_Standard, tp CIPEndpoint, conn *serverConnection) {
+func (h *serverTCPHandler) ioConnection(fwd_open msgEIPForwardOpen_Standard, tp IOHandler, conn *serverConnection) {
 	rpi := time.Duration(fwd_open.TORPI) * time.Microsecond
 	h.server.Logger.Info("IO Connection", "rpi", rpi)
 	t := time.NewTicker(rpi)

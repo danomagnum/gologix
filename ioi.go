@@ -301,12 +301,16 @@ func readTagRef(item *CIPItem) (tagRef, error) {
 	return tagRef{bySymbol: true, instance: uint32(inst), name: suffix}, nil
 }
 
-// resolve returns the full tag name, looking up a symbol instance on p.
-func (r tagRef) resolve(p CIPEndpoint) (string, bool) {
+// resolve returns the full tag name. Access by instance needs p to be Instanceable.
+func (r tagRef) resolve(p TagProvider) (string, bool) {
 	if !r.bySymbol {
 		return r.name, true
 	}
-	base, ok := symbolInstanceName(p, r.instance)
+	inst, ok := p.(Instanceable)
+	if !ok {
+		return "", false
+	}
+	base, ok := inst.TagByInstance(r.instance)
 	if !ok {
 		return "", false
 	}
@@ -314,14 +318,14 @@ func (r tagRef) resolve(p CIPEndpoint) (string, bool) {
 }
 
 // parseTagPath reads symbolic, member and element segments. rooted means the
-// tag itself was already given (by symbol instance) so the result is a suffix.
+// tag itself was given by symbol instance so the result is a suffix.
 func parseTagPath(item *CIPItem, rooted bool) (string, error) {
 
 	tag_str := ""
 
 morepath:
 	for {
-		// we haven't read all the tag path info.
+		// we haven't read all the tag path info
 		var tag_path_type byte
 		err := item.DeSerialize(&tag_path_type)
 		if err != nil {

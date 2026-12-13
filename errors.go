@@ -36,6 +36,8 @@ func (err *CIPError) Error() string {
 		return ec + " could not write attribute data - possibly in valid or wrong type"
 	case 0x0A:
 		return ec + " attribute list error, generally attribute not supported. the status of the unsupported attribute is 0x14"
+	case 0x0E:
+		return ec + " attribute not settable"
 	case 0x10:
 		switch err.Extended {
 		case 0x2101:
@@ -45,6 +47,8 @@ func (err *CIPError) Error() string {
 		}
 	case 0x13:
 		return ec + " insufficient Request Data: Data too short for expected param"
+	case 0x14:
+		return ec + " attribute not supported"
 	case 0x16:
 		return ec + " object does not exist"
 	case 0x1A:

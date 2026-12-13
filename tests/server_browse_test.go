@@ -14,7 +14,7 @@ import (
 // These tests run against an in-process gologix server, so they need no
 // hardware or test_config.json entries.
 
-func startTestServer(t *testing.T, provider *gologix.MapTagProvider) (*gologix.Server, *gologix.Client) {
+func startTestServer(t *testing.T, provider gologix.TagProvider, setup ...func(*gologix.PathRouter)) (*gologix.Server, *gologix.Client) {
 	t.Helper()
 	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -30,6 +30,9 @@ func startTestServer(t *testing.T, provider *gologix.MapTagProvider) (*gologix.S
 		t.Fatalf("parse path: %v", err)
 	}
 	router.Handle(path.Bytes(), provider)
+	for _, f := range setup {
+		f(&router)
+	}
 
 	srv := gologix.NewServer(&router)
 	go func() { _ = srv.Serve(tcpListener, udpListener) }()

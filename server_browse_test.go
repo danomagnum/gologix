@@ -26,16 +26,16 @@ func TestGetAttrSingleReplyIsRawAttributeData(t *testing.T) {
 	}
 
 	// 16 bit instance segment: class 1, instance 1, attribute 7.
-	payload, status, err := h.getAttrSingleReply(request(0x20, 0x01, 0x25, 0x00, 0x01, 0x00, 0x30, 0x07))
+	payload, status, err := h.getAttrSingleReply(request(0x20, 0x01, 0x25, 0x00, 0x01, 0x00, 0x30, 0x07), nil)
 	if err != nil || status != CIPStatus_OK {
 		t.Fatalf("status 0x%X err %v", status, err)
 	}
 	name := srv.Attributes[7].(string)
-	if len(payload) != 1 || !bytes.Equal(payload[0].([]byte), append([]byte{byte(len(name))}, name...)) {
+	if !bytes.Equal(payload, append([]byte{byte(len(name))}, name...)) {
 		t.Errorf("payload %v, want SHORT_STRING %q", payload, name)
 	}
 
-	_, status, _ = h.getAttrSingleReply(request(0x20, 0x01, 0x24, 0x01))
+	_, status, _ = h.getAttrSingleReply(request(0x20, 0x01, 0x24, 0x01), nil)
 	if status != CIPStatus_PathSegmentError {
 		t.Errorf("missing attribute segment status 0x%X, want 0x%X", status, CIPStatus_PathSegmentError)
 	}
@@ -46,7 +46,7 @@ func TestBuildSymbolListHonorsRequestedAttributes(t *testing.T) {
 
 	// pycomm3's request: name, type, address, object address, software control, dimensions, external access.
 	attrs := []uint16{1, 2, 3, 5, 6, 8, 10}
-	payload, status := buildSymbolObjectInstanceListResponse(tags, 2, attrs, symbolListMaxPayload)
+	payload, status := buildSymbolObjectInstanceListResponse(tags, nil, 2, attrs, symbolListMaxPayload)
 	if status != CIPStatus_OK {
 		t.Fatalf("status 0x%X", status)
 	}
@@ -62,12 +62,12 @@ func TestBuildSymbolListHonorsRequestedAttributes(t *testing.T) {
 		t.Errorf("payload\n% X\nwant\n% X", payload, want.Bytes())
 	}
 
-	payload, _ = buildSymbolObjectInstanceListResponse(tags, 1, []uint16{2}, symbolListMaxPayload)
+	payload, _ = buildSymbolObjectInstanceListResponse(tags, nil, 1, []uint16{2}, symbolListMaxPayload)
 	if typ := binary.LittleEndian.Uint16(payload[4:]); typ != uint16(CIPTypeDINT)|1<<13 {
 		t.Errorf("array symbol type 0x%04X, want one dimension flagged", typ)
 	}
 
-	if _, status := buildSymbolObjectInstanceListResponse(tags, 1, []uint16{1, 99}, symbolListMaxPayload); status != CIPStatus_AttributeNotSupported {
+	if _, status := buildSymbolObjectInstanceListResponse(tags, nil, 1, []uint16{1, 99}, symbolListMaxPayload); status != CIPStatus_AttributeNotSupported {
 		t.Errorf("unknown attribute status 0x%X", status)
 	}
 }

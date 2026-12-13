@@ -50,7 +50,7 @@ func (h *serverTCPHandler) unconnectedData(item CIPItem) error {
 	// Identity (and a handful of other classes) right after Get_Attributes_All
 	// to validate the peer. Routing it here avoids the silent-drop trap.
 	case CIPService_GetAttributeSingle:
-		err = h.unconnectedServiceGetAttrSingle(item)
+		err = h.unconnectedServiceGetAttrSingle(item, -1)
 		if err != nil {
 			return fmt.Errorf("problem handling get attribute single. %w", err)
 		}
@@ -59,7 +59,7 @@ func (h *serverTCPHandler) unconnectedData(item CIPItem) error {
 	// in CIP Object mode emits Service 0x10 when a numeric/string input
 	// pushes a new value to a bound CIA expression.
 	case CIPService_SetAttributeSingle:
-		err = h.unconnectedServiceSetAttrSingle(item)
+		err = h.unconnectedServiceSetAttrSingle(item, len(item.Data), -1)
 		if err != nil {
 			return fmt.Errorf("problem handling set attribute single. %w", err)
 		}
@@ -101,13 +101,16 @@ func (h *serverTCPHandler) unconnectedData(item CIPItem) error {
 		if err != nil {
 			return fmt.Errorf("error getting embedded service. %w", err)
 		}
+		// the route follows the embedded request and its pad byte
+		reqEnd := item.Pos - 1 + int(embedded_size)
+		routeAt := reqEnd + int(embedded_size%2)
 		switch emService {
 		case CIPService_Write:
 			return h.unconnectedServiceWrite(item)
 		case CIPService_Read:
 			return h.unconnectedServiceRead(item)
 		case CIPService_GetAttributeSingle:
-			return h.unconnectedServiceGetAttrSingle(item)
+			return h.unconnectedServiceGetAttrSingle(item, routeAt)
 		case CIPService_SetAttributeSingle:
 			// Reached via FactoryTalk View's CIP Object write path: the
 			// request is wrapped in UnconnectedSend (0x52) instead of going
@@ -115,7 +118,7 @@ func (h *serverTCPHandler) unconnectedData(item CIPItem) error {
 			// case the wrapped write fell through to the default branch and
 			// FT View saw "Service not supported", which surfaced in its
 			// Diagnostics List as "Problem writing value ... to item ...".
-			return h.unconnectedServiceSetAttrSingle(item)
+			return h.unconnectedServiceSetAttrSingle(item, reqEnd, routeAt)
 		case CIPService_GetAttributeAll:
 			return h.unconnectedGetAttributeAll(item)
 		case CIPService_GetInstanceAttributeList:
@@ -262,7 +265,7 @@ func (h *serverTCPHandler) symbolListReply(req symbolListRequest, routePath []by
 		return nil, CIPStatus_PathDestinationUnknown
 	}
 
-	provider, err := h.server.Router.Resolve(routePath)
+	provider, err := h.server.Router.ResolveTags(routePath)
 	if err != nil {
 		return nil, CIPStatus_PathDestinationUnknown
 	}
@@ -274,15 +277,19 @@ func (h *serverTCPHandler) symbolListReply(req symbolListRequest, routePath []by
 		h.server.Logger.Debug("symbol list: provider does not implement TagLister; returning empty list")
 		return nil, CIPStatus_OK
 	}
-	return buildSymbolObjectInstanceListResponse(lister.TagList(), uint32(inst), req.attrs, symbolListMaxPayload)
+	var instanceOf func(string) (uint32, bool)
+	if ip, ok := provider.(Instanceable); ok {
+		instanceOf = ip.TagInstance
+	}
+	return buildSymbolObjectInstanceListResponse(lister.TagList(), instanceOf, uint32(inst), req.attrs, symbolListMaxPayload)
 }
 
 // buildSymbolObjectInstanceListResponse renders the payload for the
 // Symbol Object (Class 0x6B) Get_Instance_Attribute_List service (0x55).
 // Logix exposes every tag as one instance of Class 0x6B. Each entry is the
 // UDINT instance ID followed by the requested attributes in request order.
-// Instance IDs come from the alphabetical position of the tag name so the
-// same provider produces the same IDs across restarts - clients cache them.
+// Instance IDs come from instanceOf, skipping tags it has no ID for. With a
+// nil instanceOf they come from the alphabetical position of the tag name.
 //
 // Entries before startInstance are skipped. If the next entry would push the
 // payload past maxLen the reply stops there with CIPStatus_PartialTransfer
@@ -290,7 +297,7 @@ func (h *serverTCPHandler) symbolListReply(req symbolListRequest, routePath []by
 // unknown attribute fails the whole request with
 // CIPStatus_AttributeNotSupported since this service has no per-attribute
 // status.
-func buildSymbolObjectInstanceListResponse(tags []ServerTagInfo, startInstance uint32, attrs []uint16, maxLen int) ([]byte, CIPStatus) {
+func buildSymbolObjectInstanceListResponse(tags []ServerTagInfo, instanceOf func(string) (uint32, bool), startInstance uint32, attrs []uint16, maxLen int) ([]byte, CIPStatus) {
 	for _, a := range attrs {
 		switch a {
 		case symbolAttr_Name, symbolAttr_Type, symbolAttr_Address, symbolAttr_ObjectAddress,
@@ -300,18 +307,33 @@ func buildSymbolObjectInstanceListResponse(tags []ServerTagInfo, startInstance u
 		}
 	}
 
-	// Stable ordering keeps instance IDs deterministic across reads.
+	type symbolEntry struct {
+		id  uint32
+		tag ServerTagInfo
+	}
 	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+	entries := make([]symbolEntry, 0, len(tags))
+	for i, tag := range tags {
+		id := uint32(i + 1) // CIP instances are 1-based
+		if instanceOf != nil {
+			var ok bool
+			if id, ok = instanceOf(tag.Name); !ok || id == 0 {
+				continue
+			}
+		}
+		entries = append(entries, symbolEntry{id, tag})
+	}
+	// paging resumes from the last ID received, so entries go out in ID order
+	sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
 
 	var buf bytes.Buffer
 	var entry bytes.Buffer
-	for i, tag := range tags {
-		instanceID := uint32(i + 1) // CIP instances are 1-based
-		if instanceID < startInstance {
+	for _, e := range entries {
+		if e.id < startInstance {
 			continue
 		}
 		entry.Reset()
-		writeSymbolEntry(&entry, instanceID, tag, attrs)
+		writeSymbolEntry(&entry, e.id, e.tag, attrs)
 		if buf.Len() > 0 && buf.Len()+entry.Len() > maxLen {
 			return buf.Bytes(), CIPStatus_PartialTransfer
 		}
@@ -487,7 +509,7 @@ func (h *serverTCPHandler) unconnectedServiceWrite(item CIPItem) error {
 		return fmt.Errorf("couldn't get path. %w", err)
 	}
 
-	provider, err := h.server.Router.Resolve(path)
+	provider, err := h.server.Router.ResolveTags(path)
 	if err != nil {
 		h.server.Logger.Warn("write: unknown route", "path", path, "error", err)
 		return h.sendUnconnectedErrorReply(CIPService_Write, CIPStatus_PathDestinationUnknown)
@@ -513,183 +535,69 @@ func (h *serverTCPHandler) unconnectedServiceWrite(item CIPItem) error {
 
 }
 
-func (h *serverTCPHandler) unconnectedServiceGetAttrSingle(item CIPItem) error {
-	payload, status, err := h.getAttrSingleReply(&item)
+func (h *serverTCPHandler) unconnectedServiceGetAttrSingle(item CIPItem, routeAt int) error {
+	p, status, err := readAttrPath(&item)
 	if err != nil {
 		return err
 	}
-	if status != CIPStatus_OK {
-		return h.sendUnconnectedErrorReply(CIPService_GetAttributeSingle, status)
+	route := readRoute(&item, routeAt)
+	var payload []byte
+	if status == CIPStatus_OK {
+		payload, status = h.getAttribute(route, p)
 	}
-	return h.sendUnconnectedRRDataReply(CIPService_GetAttributeSingle, payload...)
+	return h.sendUnconnectedStatusReply(CIPService_GetAttributeSingle, status, payload)
 }
 
 // getAttrSingleReply parses a Get_Attribute_Single request starting at the
 // path size byte (the service byte has already been consumed) and returns the
-// reply payload. A non-OK status means the caller should send a CIP error
-// reply instead; a Go error means the request itself could not be read.
-//
-// Standard objects reply with the raw attribute bytes only. The Logix
-// "type code + pad" prefix belongs to Read Tag replies, not to this service.
-func (h *serverTCPHandler) getAttrSingleReply(item *CIPItem) ([]any, CIPStatus, error) {
-	pathSize, err := item.Byte()
-	if err != nil {
-		return nil, 0, fmt.Errorf("couldn't read path size: %w", err)
+// reply payload from the provider for route. A non-OK status means the caller
+// should send a CIP error reply instead; a Go error means the request itself
+// could not be read.
+func (h *serverTCPHandler) getAttrSingleReply(item *CIPItem, route []byte) ([]byte, CIPStatus, error) {
+	p, status, err := readAttrPath(item)
+	if err != nil || status != CIPStatus_OK {
+		return nil, status, err
 	}
-	pathBytes := make([]byte, int(pathSize)*2)
-	if err := item.DeSerialize(&pathBytes); err != nil {
-		return nil, 0, fmt.Errorf("couldn't read path: %w", err)
-	}
-	path := bytes.NewReader(pathBytes)
-	cls, inst, err := parseClassInstancePath(path)
-	if err != nil {
-		h.server.Logger.Debug("getattrsingle: malformed path", "bytes", pathBytes, "error", err)
-		return nil, CIPStatus_PathSegmentError, nil
-	}
-	var attr CIPAttribute
-	if err := attr.Read(path); err != nil {
-		h.server.Logger.Debug("getattrsingle: missing attribute segment", "bytes", pathBytes, "error", err)
-		return nil, CIPStatus_PathSegmentError, nil
-	}
-
-	// Custom class 0xC8: per-tag attribute container - see
-	// resolveSymbolicTagFromCustomClass. This is the bridge that lets
-	// FactoryTalk View (and any other Get_Attribute_Single client) read
-	// the gologix server's symbolic tags through plain CIA notation
-	// (`CIA:C8:<instance>:1`). Its payload mirrors Set_Attribute_Single's
-	// [type][pad][data] layout.
-	if cls == 0xC8 {
-		tagName, found := h.resolveSymbolicTagFromCustomClass(uint16(inst))
-		if !found {
-			return nil, CIPStatus_PathDestinationUnknown, nil
-		}
-		if attr != 1 {
-			return nil, CIPStatus_AttributeNotSupported, nil
-		}
-		provider, err := h.server.Router.Resolve(defaultLocalPath)
-		if err != nil {
-			return nil, CIPStatus_PathDestinationUnknown, nil
-		}
-		val, err := provider.TagRead(tagName, 1)
-		if err != nil {
-			return nil, CIPStatus_ObjectDoesNotExist, nil
-		}
-		typ, _ := GoVarToCIPType(val)
-		if typ == CIPTypeSTRING {
-			if s, ok := val.(string); ok {
-				return []any{cipStringPacker(s)}, CIPStatus_OK, nil
-			}
-		}
-		return []any{typ, byte(0), val}, CIPStatus_OK, nil
-	}
-
-	// Class 0x01 Identity is the only standard class with attribute data
-	// in this minimal server. Other classes FactoryTalk Linx probes
-	// (0x47 DLR, 0xF4 Port, ...) should produce a formal
-	// "PathDestinationUnknown" error so the originator can mark them as
-	// not-implemented and proceed.
-	if cls != CIPClass(CipObject_Identity) || inst != 1 {
-		h.server.Logger.Debug("getattrsingle: class/instance not implemented", "class", cls, "instance", inst, "attr", attr)
-		return nil, CIPStatus_PathDestinationUnknown, nil
-	}
-
-	val, ok := h.server.Attributes[attr]
-	if !ok {
-		// Real Logix controllers respond with status 0x14
-		// AttributeNotSupported, which FactoryTalk Linx interprets as
-		// "device alive but doesn't expose this attribute".
-		h.server.Logger.Debug("getattrsingle: identity attribute not supported", "attr", attr)
-		return nil, CIPStatus_AttributeNotSupported, nil
-	}
-	raw, err := encodeAttributeValue(val)
-	if err != nil {
-		h.server.Logger.Warn("getattrsingle: can't encode attribute", "attr", attr, "error", err)
-		return nil, CIPStatus_AttributeNotSupported, nil
-	}
-	return []any{raw}, CIPStatus_OK, nil
+	payload, status := h.getAttribute(route, p)
+	return payload, status, nil
 }
 
-// encodeAttributeValue renders a Server.Attributes value as the raw bytes a
-// Get_Attribute_Single reply carries. Strings are SHORT_STRINGs (the Identity
-// ProductName encoding); everything else is written little endian.
-func encodeAttributeValue(val any) ([]byte, error) {
-	switch v := val.(type) {
-	case string:
-		if len(v) > 255 {
-			v = v[:255]
-		}
-		return append([]byte{byte(len(v))}, v...), nil
-	case []byte:
-		return v, nil
+// readRoute reads the route path that follows an embedded Unconnected_Send
+// request at item offset at. A negative offset (direct UCMM) or a missing
+// route gives an empty route.
+func readRoute(item *CIPItem, at int) []byte {
+	if at < 0 || at > len(item.Data) {
+		return nil
 	}
-	var buf bytes.Buffer
-	if err := binary.Write(&buf, binary.LittleEndian, val); err != nil {
-		return nil, err
+	item.Pos = at
+	var size uint16
+	if err := item.DeSerialize(&size); err != nil {
+		return nil
 	}
-	return buf.Bytes(), nil
+	route := make([]byte, 2*int(size))
+	if err := item.DeSerialize(&route); err != nil {
+		return nil
+	}
+	return route
 }
 
-// unconnectedServiceSetAttrSingle handles CIP Set_Attribute_Single (0x10)
-// in the direct UCMM path. The only class we currently surface for write
-// is the custom 0xC8 tag-attribute bridge — Identity attributes are
-// considered read-only here. SCADA clients writing back to symbolic tags
-// via CIA paths land here.
-func (h *serverTCPHandler) unconnectedServiceSetAttrSingle(item CIPItem) error {
-	pathSize, err := item.Byte()
+// unconnectedServiceSetAttrSingle handles Set_Attribute_Single (0x10). The
+// value runs from the end of the path to item offset dataEnd; routeAt is
+// where the route of an embedded request starts, or -1 for direct UCMM.
+func (h *serverTCPHandler) unconnectedServiceSetAttrSingle(item CIPItem, dataEnd, routeAt int) error {
+	p, status, err := readAttrPath(&item)
 	if err != nil {
-		return fmt.Errorf("couldn't read path size: %w", err)
+		return err
 	}
-	if pathSize != 3 {
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_PathSegmentError)
-	}
-	var cls CIPClass
-	if err := cls.Read(&item); err != nil {
-		return fmt.Errorf("could not read class: %w", err)
-	}
-	var inst CIPInstance
-	if err := inst.Read(&item); err != nil {
-		return fmt.Errorf("could not read instance: %w", err)
-	}
-	var attr CIPAttribute
-	if err := attr.Read(&item); err != nil {
-		return fmt.Errorf("could not read attribute ID: %w", err)
-	}
-
-	if cls != 0xC8 {
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_PathDestinationUnknown)
-	}
-	if attr != 1 {
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_AttributeNotSupported)
-	}
-	tagName, found := h.resolveSymbolicTagFromCustomClass(uint16(inst))
-	if !found {
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_PathDestinationUnknown)
-	}
-
-	// Parse the incoming value. Layout matches the Get_Attribute_Single
-	// response payload: [CIPType:u8][reserved:u8][data ...] for atomic,
-	// or the cipStringPacker shape (`0xA0 0x02 <CRC2> <LEN u32> <DATA[82]>
-	// <padding[2]>`) for STRING. This is the same wire format the gologix
-	// client itself emits for writes, so existing tests cover most of the
-	// parsing edge cases via parseWriteValues.
-	values, err := parseWriteValues(&item)
-	if err != nil {
-		return fmt.Errorf("set_attr_single: parse value: %w", err)
-	}
-	if len(values) == 0 {
+	if dataEnd < item.Pos || dataEnd > len(item.Data) {
 		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_NotEnoughData)
 	}
-
-	provider, err := h.server.Router.Resolve(defaultLocalPath)
-	if err != nil {
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_PathDestinationUnknown)
+	data := item.Data[item.Pos:dataEnd]
+	route := readRoute(&item, routeAt)
+	if status == CIPStatus_OK {
+		status = h.setAttribute(route, p, data)
 	}
-	value := values[0]
-	if err := provider.TagWrite(tagName, value); err != nil {
-		h.server.Logger.Warn("set_attr_single: tag write failed", "tag", tagName, "err", err)
-		return h.sendUnconnectedErrorReply(CIPService_SetAttributeSingle, CIPStatus_InvalidAttributeValue)
-	}
-	return h.sendUnconnectedRRDataReply(CIPService_SetAttributeSingle)
+	return h.sendUnconnectedStatusReply(CIPService_SetAttributeSingle, status, nil)
 }
 
 // defaultLocalPath is the routing path that the gologix sample server uses
@@ -709,7 +617,7 @@ var defaultLocalPath = []byte{1, 0}
 // browsable tag set), if the instance is out of range, or if the index
 // arithmetic underflows.
 func (h *serverTCPHandler) resolveSymbolicTagFromCustomClass(instance uint16) (string, bool) {
-	provider, err := h.server.Router.Resolve(defaultLocalPath)
+	provider, err := h.server.Router.ResolveTags(defaultLocalPath)
 	if err != nil {
 		return "", false
 	}
@@ -718,7 +626,7 @@ func (h *serverTCPHandler) resolveSymbolicTagFromCustomClass(instance uint16) (s
 
 // symbolInstanceName maps a Symbol Object instance to its tag name using the
 // same numbering as buildSymbolObjectInstanceListResponse.
-func symbolInstanceName(provider CIPEndpoint, instance uint32) (string, bool) {
+func symbolInstanceName(provider TagProvider, instance uint32) (string, bool) {
 	lister, ok := provider.(TagLister)
 	if !ok {
 		return "", false
@@ -758,7 +666,7 @@ func (h *serverTCPHandler) unconnectedServiceRead(item CIPItem) error {
 	}
 	h.server.Logger.Debug("read", "tag", ref, "path", path, "qty", qty)
 
-	provider, err := h.server.Router.Resolve(path)
+	provider, err := h.server.Router.ResolveTags(path)
 	if err != nil {
 		h.server.Logger.Warn("read: unknown route", "path", path, "error", err)
 		return h.sendUnconnectedErrorReply(CIPService_Read, CIPStatus_PathDestinationUnknown)
