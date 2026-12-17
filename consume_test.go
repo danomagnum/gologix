@@ -11,6 +11,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/danomagnum/gologix/lgxtypes"
 )
 
 type consumeTestUDT struct {
@@ -369,5 +371,55 @@ func TestConsumeCodecSizes(t *testing.T) {
 	_, _, err = consumeCodec[[]int32]()
 	if err == nil {
 		t.Fatal("slice should be rejected: it has no fixed size")
+	}
+}
+
+// a produced UDT that starts with CONNECTION_STATUS, like the test PLCs' TestProduce.
+type consumeTestStatusUDT struct {
+	Status lgxtypes.CONNECTION_STATUS
+	D0     int32
+	D1     int32
+}
+
+func TestConsumeCodecConnectionStatus(t *testing.T) {
+	size, decode, err := consumeCodec[consumeTestStatusUDT]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size != 12 {
+		t.Fatalf("size %d, want 12", size)
+	}
+
+	cases := []struct {
+		status       uint32
+		run, faulted bool
+	}{
+		{0, false, false},
+		{1, true, false},
+		{2, false, true},
+		{3, true, true},
+		{0xFFFFFFFC, false, false}, // other bits of the hidden member are ignored
+	}
+	for _, c := range cases {
+		b := binary.LittleEndian.AppendUint32(nil, c.status)
+		b = binary.LittleEndian.AppendUint32(b, uint32(1234))
+		b = binary.LittleEndian.AppendUint32(b, uint32(0xFFFFFB2E)) // -1234
+		v, err := decode(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := consumeTestStatusUDT{lgxtypes.CONNECTION_STATUS{RunMode: c.run, ConnectionFaulted: c.faulted}, 1234, -1234}
+		if v != want {
+			t.Errorf("status 0x%08X: got %+v, want %+v", c.status, v, want)
+		}
+
+		// and it packs back to the same flag bits.
+		buf := bytes.Buffer{}
+		if _, err := Pack(&buf, want); err != nil {
+			t.Fatal(err)
+		}
+		if got := binary.LittleEndian.Uint32(buf.Bytes()); got != c.status&3 {
+			t.Errorf("status 0x%08X packed to 0x%08X, want 0x%08X", c.status, got, c.status&3)
+		}
 	}
 }

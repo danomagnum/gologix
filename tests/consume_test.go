@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"github.com/danomagnum/gologix"
+	"github.com/danomagnum/gologix/lgxtypes"
 )
 
-// TestProduce is a produced tag in each test PLC made of three DINTs.
+// TestProduce is a produced tag in each test PLC: a CONNECTION_STATUS and two DINTs.
 // The PLC logic increments D0 and decrements D1, so D0 only ever goes up and D1 only ever goes down.
 type testProduce struct {
-	ConnectionStatus int32
+	ConnectionStatus lgxtypes.CONNECTION_STATUS
 	D0               int32
 	D1               int32
 }
@@ -57,6 +58,7 @@ func TestConsume(t *testing.T) {
 				t.Fatalf("couldn't read %s: %v", tag, err)
 			}
 			t.Logf("read     %+v", before)
+			checkStatus(t, "read", before)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -79,6 +81,7 @@ func TestConsume(t *testing.T) {
 					}
 					t.Logf("consumed %+v", v)
 					checkProgress(t, "consumed value", prev, v, got > 0)
+					checkStatus(t, "consumed value", v)
 					prev = v
 				case <-timeout:
 					t.Fatalf("only got %d of %d values in 3s", got, want)
@@ -122,5 +125,16 @@ func checkProgress(t *testing.T, what string, prev, cur testProduce, strict bool
 	}
 	if cur.D1 > prev.D1 || (strict && cur.D1 == prev.D1) {
 		t.Errorf("%s: D1 went from %d to %d, want it decreasing", what, prev.D1, cur.D1)
+	}
+}
+
+// checkStatus checks the producing PLC reports it is running and the connection is healthy.
+func checkStatus(t *testing.T, what string, v testProduce) {
+	t.Helper()
+	if !v.ConnectionStatus.RunMode {
+		t.Errorf("%s: ConnectionStatus.RunMode is false, want true (is the PLC in run mode?)", what)
+	}
+	if v.ConnectionStatus.ConnectionFaulted {
+		t.Errorf("%s: ConnectionStatus.ConnectionFaulted is true, want false", what)
 	}
 }
