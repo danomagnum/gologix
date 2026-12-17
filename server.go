@@ -2,6 +2,7 @@ package gologix
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"math/rand"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +26,57 @@ type Server struct {
 	Router      *PathRouter
 	Attributes  map[CIPAttribute]any
 	Logger      *slog.Logger
+
+	// lifecycle. ready is closed once Serve has its listeners; closed is closed by Close().
+	initOnce  sync.Once
+	readyOnce sync.Once
+	closeOnce sync.Once
+	ready     chan struct{}
+	closed    chan struct{}
+
+	// consumed-tag subscriptions, keyed by the T->O connection ID we assigned in the forward open.
+	consumersMu sync.Mutex
+	consumers   map[uint32]*consumer
+}
+
+// ErrServerClosed is returned by Serve and ListenAndServe after a call to Close,
+// and by Subscription.Err for consumes that ended because the server closed.
+var ErrServerClosed = errors.New("gologix: server closed")
+
+// lazyInit sets up the fields that must exist before Serve, Close, or Consume touch them.
+// It lets a Server built as a struct literal (instead of with NewServer) still work.
+func (srv *Server) lazyInit() {
+	srv.initOnce.Do(func() {
+		srv.ready = make(chan struct{})
+		srv.closed = make(chan struct{})
+		srv.consumers = make(map[uint32]*consumer)
+	})
+}
+
+// Close stops the server. Serve and ListenAndServe return ErrServerClosed, and any
+// running consumes end with ErrServerClosed. Calling Close more than once is safe.
+func (srv *Server) Close() error {
+	srv.lazyInit()
+	srv.closeOnce.Do(func() { close(srv.closed) })
+	return nil
+}
+
+// waitReady blocks until Serve has its listeners open, the server is closed, or ctx is done.
+func (srv *Server) waitReady(ctx context.Context) error {
+	srv.lazyInit()
+	select {
+	case <-srv.ready:
+	case <-srv.closed:
+		return ErrServerClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-srv.closed:
+		return ErrServerClosed
+	default:
+		return nil
+	}
 }
 
 // an instance of serverTCPHandler will be created for every incoming connection to the EIP tcp port.
@@ -45,6 +98,7 @@ type serverTCPHandler struct {
 // After setting up the server use the Serve() method to listen on the appropriate TCP and UDP ports
 func NewServer(r *PathRouter) *Server {
 	srv := Server{}
+	srv.lazyInit()
 	srv.Logger = slog.Default()
 	srv.ConnMgr.Init(srv.Logger)
 	srv.Router = r
@@ -80,6 +134,7 @@ func (srv *Server) ListenAndServe() error {
 // use this instead of ListenAndServe() to use non-standard ports
 // Note that for now, the server takes ownership of the provided listeners and will close them when Serve() returns.
 func (srv *Server) Serve(tcpListener net.Listener, udpListener net.PacketConn) error {
+	srv.lazyInit()
 	srv.ConnMgr.Init(srv.Logger)
 
 	var err error
@@ -90,8 +145,8 @@ func (srv *Server) Serve(tcpListener net.Listener, udpListener net.PacketConn) e
 	srv.Logger.Info("Listening on UDP", "address", udpListener.LocalAddr().String())
 
 	// we'll start two server goroutines and then wait for either of them to error out on the error channel.
-
-	errCh := make(chan error)
+	// buffered so the second goroutine to exit doesn't block forever.
+	errCh := make(chan error, 2)
 
 	go func() {
 		err := srv.serveUDP()
@@ -107,9 +162,19 @@ func (srv *Server) Serve(tcpListener net.Listener, udpListener net.PacketConn) e
 		}
 	}()
 
-	// we will wait forever for one of the serve goroutines to let us know they crashed.
+	// listeners are set; consumes waiting on the server can go ahead now.
+	srv.readyOnce.Do(func() { close(srv.ready) })
+
+	// we will wait for Close() or for one of the serve goroutines to let us know they crashed.
 	// then we'll close them both and check for errors, combining them all together and returning it.
-	err = <-errCh
+	select {
+	case err = <-errCh:
+	case <-srv.closed:
+		srv.TCPListener.Close()
+		srv.UDPListener.Close()
+		srv.endConsumers(ErrServerClosed)
+		return ErrServerClosed
+	}
 	final_err := newMultiError(err)
 
 	err = srv.TCPListener.Close()
@@ -120,6 +185,7 @@ func (srv *Server) Serve(tcpListener net.Listener, udpListener net.PacketConn) e
 	if err != nil {
 		final_err.Add(fmt.Errorf("err on udp close: %w", err))
 	}
+	srv.endConsumers(final_err)
 
 	return final_err
 
@@ -176,7 +242,6 @@ func (srv *Server) serveUDP() error {
 			srv.Logger.Debug("udp buffer size not big enough!")
 			continue
 		}
-		_ = addr // don't need this yet.
 		// we've read a packet on udp so we need to parse the eip data
 
 		items, err := readItems(buf)
@@ -196,6 +261,12 @@ func (srv *Server) serveUDP() error {
 				srv.Logger.Debug("problem reading sequence address info.")
 				continue
 			}
+			// produced data for one of our consumed tags arrives on the T->O connection ID we picked.
+			if c := srv.getConsumer(io_info.ConnectionID); c != nil {
+				c.deliver(consumedPacket{seq: io_info.SequenceCount, data: items[1].Data, from: addr})
+				continue
+			}
+
 			h, err := srv.ConnMgr.GetByOT(io_info.ConnectionID)
 			if err != nil {
 				srv.Logger.Debug("couldn't find handler to handle IO message", "connection", io_info.ConnectionID)
@@ -554,8 +625,10 @@ func (h *serverTCPHandler) sendRRData(hdr eipHeader) error {
 	if err != nil {
 		return fmt.Errorf("problem reading items for rrData %w", err)
 	}
-	if len(items) != 2 {
-		return fmt.Errorf("expected 2 items. got %v", len(items))
+	// a forward open for a class 1 connection may carry extra socket address items after the
+	// address and data items; we don't need them.
+	if len(items) < 2 {
+		return fmt.Errorf("expected at least 2 items. got %v", len(items))
 	}
 	switch items[1].Header.ID {
 	case cipItem_ConnectedData:

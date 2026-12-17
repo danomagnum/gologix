@@ -144,11 +144,14 @@ func (client *Client) send_recv_data(ctx context.Context, cmd CIPCommand, msgs .
 	if err := ctx.Err(); err != nil {
 		return eipHeader{}, nil, err
 	}
+	// build under the mutex: building the header updates client state (HeaderSequenceCounter),
+	// and other goroutines (keepalive, consumed tags) share the client.
+	client.mutex.Lock()
 	buffer, err := client.sendMsgBuild(cmd, msgs...)
 	if err != nil {
+		client.mutex.Unlock()
 		return eipHeader{}, nil, fmt.Errorf("error preparing to send message: %w", err)
 	}
-	client.mutex.Lock()
 
 	err = client.sendData(ctx, buffer)
 	if err != nil {
