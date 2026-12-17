@@ -518,6 +518,11 @@ func (client *Client) parseResponse(header *eipHeader, data *bytes.Buffer) ([]CI
 			slog.Any("status", respHeader.Status),
 			slog.String("statusDesc", respHeader.Status.String()),
 		)
+		if len(extended_status) >= 2 {
+			ext := binary.LittleEndian.Uint16(extended_status)
+			client.Logger.Error(errMsg, slog.Any("extendedStatus", fmt.Sprintf("0x%04X", ext)))
+			return nil, fmt.Errorf("%s status: %v extended status: 0x%04X", errMsg, respHeader.Status, ext)
+		}
 		return nil, fmt.Errorf("%s status: %v", errMsg, respHeader.Status)
 	}
 	return items, nil
