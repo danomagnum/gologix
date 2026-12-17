@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/danomagnum/gologix"
+	"github.com/danomagnum/gologix/lgxtypes"
 )
 
 // Demo program for consuming a produced tag named "TestProduce" from the controller.
@@ -25,9 +26,10 @@ import (
 //
 // Press Ctrl-C to stop.
 
-// a struct that matches the produced tag's layout.  CONNECTION_STATUS is 4 bytes, so an int32 will hold it.
+// a struct that matches the produced tag's layout.  lgxtypes.CONNECTION_STATUS decodes the
+// controller's RunMode and ConnectionFaulted flags.
 type ProdConTest struct {
-	ConnectionStatus int32
+	ConnectionStatus lgxtypes.CONNECTION_STATUS
 	D0               int32
 	D1               int32
 }
@@ -75,6 +77,9 @@ func main() {
 	// sub.C gets a new value every time the controller sends new data.  It only holds the latest
 	// value, so if this loop falls behind it skips old values instead of building up a backlog.
 	for v := range sub.C {
+		if !v.ConnectionStatus.RunMode {
+			log.Printf("controller is not in run mode")
+		}
 		log.Printf("TestProduce: %+v", v)
 	}
 
