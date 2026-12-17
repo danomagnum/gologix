@@ -295,9 +295,23 @@ func TestConsumeWaitsForServer(t *testing.T) {
 
 // The forward open for tag HGC1 from Consume.pcapng, sent by a controller consuming a
 // 468 byte produced tag from slot 1 at a 2ms RPI. Starts after the 24 byte encapsulation header.
-const capturedConsumeForwardOpen = "000000000000030000000000b2003c005402200624010a05000000000e004dc20e00c80397b8d9390000000040420f000248d0070000d649810901013404000000000000000091044847433101801000000208ae000000000000000000000000"
+//
+// We send the same request except for the connection path. The capture names the tag alone
+// (91 04 "HGC1"); we wrap it in class 0x69 instance 1 (20 69 24 01) and connection point 1 (2c 01),
+// which a v35 CompactLogix requires. So the item length is 0x42 instead of 0x3c and the path
+// size is 12 words instead of 9.
+const capturedConsumeForwardOpen = "000000000000030000000000b200" +
+	"4200" + // unconnected data item length (capture: 3c00)
+	"5402200624010a05000000000e004dc20e00c80397b8d9390000000040420f000248d0070000d64981" +
+	"0c" + // connection path size in words (capture: 09)
+	"0101" + // route: backplane, slot 1
+	"34040000000000000000" + // electronic key
+	"20692401" + // class 0x69 instance 1 (not in capture)
+	"910448474331" + // "HGC1"
+	"2c01" + // connection point 1 (not in capture)
+	"01801000000208ae000000000000000000000000" // sockaddr item: port 2222
 
-func TestConsumeForwardOpenMatchesCapture(t *testing.T) {
+func TestConsumeForwardOpenBytes(t *testing.T) {
 	client := NewClient("192.168.20.21")
 	client.VendorId = 0x03c8
 	client.SerialNumber = 0x39d9b897

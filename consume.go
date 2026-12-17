@@ -291,7 +291,15 @@ func consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 }
 
 // consumeConnectionPath builds the forward open connection path for a produced tag:
-// the route to the controller, an electronic key that matches anything, then the tag name.
+//
+//	route to the controller          e.g. 01 00 (backplane, slot 0)
+//	electronic key                   34 04 + 8 zero bytes: matches any device
+//	class 0x69, instance 1           the controller's produced/consumed tag object
+//	tag name                         91 <len> <name> [pad]
+//	connection point 1               2C 01
+//
+// Without the class 0x69 and connection point segments a v35 CompactLogix rejects the
+// forward open with extended status 0x0814, though some controllers accept the tag name alone.
 func consumeConnectionPath(route *bytes.Buffer, tag string) ([]byte, error) {
 	sym, err := marshalIOIPart(tag)
 	if err != nil {
@@ -301,9 +309,10 @@ func consumeConnectionPath(route *bytes.Buffer, tag string) ([]byte, error) {
 	if route != nil {
 		b.Write(route.Bytes())
 	}
-	// electronic key segment, format 4, all zeros = don't check vendor/type/product/revision.
 	b.Write([]byte{0x34, 0x04, 0, 0, 0, 0, 0, 0, 0, 0})
+	b.Write([]byte{0x20, byte(CipObject_IOClass), 0x24, 0x01})
 	b.Write(sym)
+	b.Write([]byte{0x2C, 0x01})
 	return b.Bytes(), nil
 }
 
