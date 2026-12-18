@@ -85,3 +85,46 @@ func TestConnParams(t *testing.T) {
 		t.Errorf("redundant owner: got 0x%04X, want 0x8000", got)
 	}
 }
+
+// An error reply with no extended status stops after the status, without the type bytes a good reply
+// has. It has to come back as the controller's status, not a short read.
+func TestDecodeReadResult(t *testing.T) {
+	cases := []struct {
+		name    string
+		reply   []byte
+		code    byte
+		ext     uint16
+		typ     CIPType
+		wantErr bool
+	}{
+		{"good DINT", []byte{1, 0, 0xCC, 0, 0, 0, 0xC4, 0, 1, 2, 3, 4}, 0, 0, CIPTypeDINT, false},
+		{"bad, no extended status", []byte{1, 0, 0xCC, 0, 0x05, 0}, 0x05, 0, 0, true},
+		{"bad, extended status", []byte{1, 0, 0xCC, 0, 0xFF, 1, 0x07, 0x21}, 0xFF, 0x2107, 0, true},
+		{"partial transfer", []byte{1, 0, 0xCC, 0, 0x06, 0, 0xC4, 0, 1, 2}, 0x06, 0, CIPTypeDINT, false},
+	}
+	for _, c := range cases {
+		h, err := decodeReadResult(bytes.NewReader(c.reply))
+		if err != nil {
+			t.Errorf("%s: decode: %v", c.name, err)
+			continue
+		}
+		if c.typ != 0 && h.Type != c.typ {
+			t.Errorf("%s: type 0x%X, want 0x%X", c.name, h.Type, c.typ)
+		}
+		if c.code == byte(CIPStatus_PartialTransfer) {
+			continue // not an error: the caller goes on to read the rest
+		}
+		err = h.statusError("read of X")
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: statusError = %v, want error %v", c.name, err, c.wantErr)
+			continue
+		}
+		var cipErr *CIPError
+		if c.wantErr && (!errors.As(err, &cipErr) || cipErr.Code != c.code || cipErr.Extended != c.ext) {
+			t.Errorf("%s: got %v, want status 0x%02X extended 0x%04X", c.name, err, c.code, c.ext)
+		}
+	}
+	if _, err := decodeReadResult(bytes.NewReader([]byte{1, 0, 0xCC})); err == nil {
+		t.Error("truncated header decoded without error")
+	}
+}

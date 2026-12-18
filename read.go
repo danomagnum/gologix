@@ -469,8 +469,7 @@ func (client *Client) ReadSingleWithContext(ctx context.Context, tag string, dat
 	if len(items) != 2 {
 		return 0, fmt.Errorf("wrong Number of Items. Expected 2 but got %v", len(items))
 	}
-	var hdr2 msgCIPReadResultData
-	err = items[1].DeSerialize(&hdr2)
+	hdr2, err := decodeReadResult(&items[1])
 	if err != nil {
 		return 0, fmt.Errorf("problem reading item 2's header. %w", err)
 	}
@@ -976,8 +975,24 @@ func (client *Client) readList(ctx context.Context, tags []tagDesc) ([]any, erro
 	for i := 0; i < int(reply_hdr.Reply_Count); i++ {
 		offset := offset_table[i] + 10 // offset doesn't start at 0 in the item
 		myBytes := bytes.NewBuffer(rb[offset:])
+		// an error reply with no extended status ends after the status, without the type bytes.
 		rHdr := msgMultiReadResult{}
-		err = binary.Read(myBytes, binary.LittleEndian, &rHdr)
+		err = binary.Read(myBytes, binary.LittleEndian, &rHdr.Service)
+		if err == nil {
+			err = binary.Read(myBytes, binary.LittleEndian, &rHdr.Reserved)
+		}
+		if err == nil {
+			err = binary.Read(myBytes, binary.LittleEndian, &rHdr.Status)
+		}
+		if err == nil {
+			err = binary.Read(myBytes, binary.LittleEndian, &rHdr.ExtStatusSize)
+		}
+		if err == nil && !replyEndsAtStatus(rHdr.Status, rHdr.ExtStatusSize) {
+			err = binary.Read(myBytes, binary.LittleEndian, &rHdr.Type)
+			if err == nil {
+				err = binary.Read(myBytes, binary.LittleEndian, &rHdr.Reserved2)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("problem reading multi result header. %w", err)
 		}
@@ -1295,8 +1310,8 @@ func (client *Client) sendFragReadRequest(ctx context.Context, ioi *tagIOI, elem
 		return nil, 0, fmt.Errorf("FragRead expected 2 items, got %d", len(items))
 	}
 
-	var hdr2 msgCIPReadResultData
-	if err := items[1].DeSerialize(&hdr2); err != nil {
+	hdr2, err := decodeReadResult(&items[1])
+	if err != nil {
 		return nil, 0, fmt.Errorf("FragRead inner header: %w", err)
 	}
 	return items[1].Data[items[1].Pos:], hdr2.Status[1], nil
