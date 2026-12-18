@@ -1,5 +1,5 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<RSLogix5000Content SchemaRevision="1.0" SoftwareRevision="35.00" TargetName="gologix_tests" TargetType="Program" ContainsContext="true" Owner="Windows User" ExportDate="Mon May 18 22:40:09 2026" ExportOptions="References NoRawData L5KData DecoratedData Context Dependencies ForceProtectedEncoding AllProjDocTrans">
+<RSLogix5000Content SchemaRevision="1.0" SoftwareRevision="35.00" TargetName="gologix_tests" TargetType="Program" ContainsContext="true" Owner="Windows User" ExportDate="Thu Dec 17 21:32:17 2026" ExportOptions="References NoRawData L5KData DecoratedData Context Dependencies ForceProtectedEncoding AllProjDocTrans">
 <Controller Use="Context" Name="L27">
 <DataTypes Use="Context">
 <DataType Name="BigString" Family="StringFamily" Class="User">
@@ -25,6 +25,21 @@
 <Dependency Type="DataType" Name="TestUDT"/>
 <Dependency Type="DataType" Name="TestUDT2"/>
 </Dependencies>
+</DataType>
+<DataType Name="ProdConTest" Family="NoFamily" Class="User">
+<Members>
+<Member Name="Connection_Status" DataType="CONNECTION_STATUS" Dimension="0" Radix="NullType" Hidden="false" ExternalAccess="Read/Write"/>
+<Member Name="d0" DataType="DINT" Dimension="0" Radix="Decimal" Hidden="false" ExternalAccess="Read/Write"/>
+<Member Name="d1" DataType="DINT" Dimension="0" Radix="Decimal" Hidden="false" ExternalAccess="Read/Write"/>
+</Members>
+</DataType>
+<DataType Name="TestProduceNoConnectionStatus" Family="NoFamily" Class="User">
+<Members>
+<Member Name="D0" DataType="DINT" Dimension="0" Radix="Decimal" Hidden="false" ExternalAccess="Read/Write"/>
+<Member Name="D1" DataType="DINT" Dimension="0" Radix="Decimal" Hidden="false" ExternalAccess="Read/Write"/>
+<Member Name="R0" DataType="REAL" Dimension="0" Radix="Float" Hidden="false" ExternalAccess="Read/Write"/>
+<Member Name="R1" DataType="REAL" Dimension="0" Radix="Float" Hidden="false" ExternalAccess="Read/Write"/>
+</Members>
 </DataType>
 <DataType Name="TestUDT" Family="NoFamily" Class="User">
 <Members>
@@ -151,6 +166,36 @@
 <Data Format="Message">
 <MessageParameters MessageType="CIP Generic" RequestedLength="0" ConnectedFlag="2" ConnectionPath="2, 192.168.2.3, 1, 0" CommTypeCode="0" ServiceCode="16#000e" ObjectType="16#0006" TargetObject="1" AttributeNumber="16#0023" LocalIndex="0" DestinationTag="GetPropResult[0]"
  LargePacketUsage="false"/>
+</Data>
+</Tag>
+<Tag Name="TestProduce" TagType="Produced" DataType="ProdConTest" Constant="false" ExternalAccess="Read/Write">
+<ProduceInfo ProduceCount="5" ProgrammaticallySendEventTrigger="false" UnicastPermitted="true" MinimumRPI="1" MaximumRPI="536870.900" DefaultRPI="0"/>
+<Data Format="L5K">
+<![CDATA[[[1],12046,-12046]]]>
+</Data>
+<Data Format="Decorated">
+<Structure DataType="ProdConTest">
+<StructureMember Name="Connection_Status" DataType="CONNECTION_STATUS">
+<DataValueMember Name="RunMode" DataType="BOOL" Value="1"/>
+<DataValueMember Name="ConnectionFaulted" DataType="BOOL" Value="0"/>
+</StructureMember>
+<DataValueMember Name="d0" DataType="DINT" Radix="Decimal" Value="12046"/>
+<DataValueMember Name="d1" DataType="DINT" Radix="Decimal" Value="-12046"/>
+</Structure>
+</Data>
+</Tag>
+<Tag Name="TestProduceNoConnSts" TagType="Produced" DataType="TestProduceNoConnectionStatus" Constant="false" ExternalAccess="Read/Write">
+<ProduceInfo ProduceCount="5" ProgrammaticallySendEventTrigger="false" UnicastPermitted="true" MinimumRPI="1" MaximumRPI="536870.900" DefaultRPI="0"/>
+<Data Format="L5K">
+<![CDATA[[11610,-11610,0.00000000e+000,0.00000000e+000]]]>
+</Data>
+<Data Format="Decorated">
+<Structure DataType="TestProduceNoConnectionStatus">
+<DataValueMember Name="D0" DataType="DINT" Radix="Decimal" Value="11610"/>
+<DataValueMember Name="D1" DataType="DINT" Radix="Decimal" Value="-11610"/>
+<DataValueMember Name="R0" DataType="REAL" Radix="Float" Value="0.0"/>
+<DataValueMember Name="R1" DataType="REAL" Radix="Float" Value="0.0"/>
+</Structure>
 </Data>
 </Tag>
 <Tag Name="TestReal" TagType="Base" DataType="REAL" Radix="Float" Constant="false" ExternalAccess="Read/Write">
@@ -416,7 +461,7 @@
 </Tag>
 <Tag Name="CounterBytes" TagType="Base" DataType="SINT" Dimensions="32" Radix="Decimal" Constant="false" ExternalAccess="Read/Write">
 <Data Format="L5K">
-<![CDATA[[0,0,0,8,-89,-106,8,0,120,2,0,0,0,0,0,0,10,0,0,-128,12,0,0,-128,-92,114,57,-15,-12,39,0,0]]]>
+<![CDATA[[0,0,0,8,-89,-106,8,0,120,2,0,0,0,0,0,0,10,0,0,-128,12,0,0,-128,-92,114,57,-15,-124,43,0,0]]]>
 </Data>
 <Data Format="Decorated">
 <Array DataType="SINT" Dimensions="32" Radix="Decimal">
@@ -448,8 +493,8 @@
 <Element Index="[25]" Value="114"/>
 <Element Index="[26]" Value="57"/>
 <Element Index="[27]" Value="-15"/>
-<Element Index="[28]" Value="-12"/>
-<Element Index="[29]" Value="39"/>
+<Element Index="[28]" Value="-124"/>
+<Element Index="[29]" Value="43"/>
 <Element Index="[30]" Value="0"/>
 <Element Index="[31]" Value="0"/>
 </Array>
@@ -1569,7 +1614,7 @@
 </Tag>
 <Tag Name="TestTimer" TagType="Base" DataType="TIMER" Constant="false" ExternalAccess="Read/Write">
 <Data Format="L5K">
-<![CDATA[[414830,2345,0]]]>
+<![CDATA[[1332382,2345,0]]]>
 </Data>
 <Data Format="Decorated">
 <Structure DataType="TIMER">
@@ -1619,14 +1664,14 @@
 </Tag>
 <Tag Name="TimerBytes" TagType="Base" DataType="SINT" Dimensions="64" Radix="Decimal" Constant="false" ExternalAccess="Read/Write">
 <Data Format="L5K">
-<![CDATA[[110,84,6,0,41,9,0,0,0,0,0,0,0,0,0,0,10,0,0,-128,8,0,0,-128,-92,114,57,-15,-84,40,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+<![CDATA[[-98,84,20,0,41,9,0,0,0,0,0,0,0,0,0,0,10,0,0,-128,8,0,0,-128,-92,114,57,-15,60,44,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 		,0,0,0,0]]]>
 </Data>
 <Data Format="Decorated">
 <Array DataType="SINT" Dimensions="64" Radix="Decimal">
-<Element Index="[0]" Value="110"/>
+<Element Index="[0]" Value="-98"/>
 <Element Index="[1]" Value="84"/>
-<Element Index="[2]" Value="6"/>
+<Element Index="[2]" Value="20"/>
 <Element Index="[3]" Value="0"/>
 <Element Index="[4]" Value="41"/>
 <Element Index="[5]" Value="9"/>
@@ -1652,8 +1697,8 @@
 <Element Index="[25]" Value="114"/>
 <Element Index="[26]" Value="57"/>
 <Element Index="[27]" Value="-15"/>
-<Element Index="[28]" Value="-84"/>
-<Element Index="[29]" Value="40"/>
+<Element Index="[28]" Value="60"/>
+<Element Index="[29]" Value="44"/>
 <Element Index="[30]" Value="0"/>
 <Element Index="[31]" Value="0"/>
 <Element Index="[32]" Value="0"/>
@@ -1834,33 +1879,33 @@
 </Tag>
 <Tag Name="WriteStrings" TagType="Base" DataType="STRING" Dimensions="10" Constant="false" ExternalAccess="Read/Write">
 <Data Format="L5K">
-<![CDATA[[[50,'W2Cj892i23mffvcuKEGoxbAy0Au3FlHNsn3ylFjTr8wPRV59Fn$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[3,'7wz$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[78,'7YKxNTYp6sgISeUlIr7Yq0fTM2uDxcTDJyCOZKH4X4oXBob17ZvUVYjQBFhntmjcxkJ1JgT0W3jgWd$00$00$00$00'
-		],[9,'ak1gWCNb4$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[52,'tUsWHucprpfUkd0AhL0fXoXfh8JnHikvZQqm0PwPCArBOfKHpPBl$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[74,'1yrMrlmthniZ2vy0qnXOreGVWXP82FIQKupmZGtOpXRDCbxalu2Bo6VUp3eabfyWOSfGP8G4RI$00$00$00$00$00$00$00$00'
-		],[6,'502oi3$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[44,'468sza0SWbYnUg4JfYWvk9jKxpCmQM1s9xFHTSEtBHrl$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[6,'E65Us6$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
-		],[13,'qGqgaTzhWNg0g$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+<![CDATA[[[78,'9lK8WyQw5pRQjrGyWQykEUYGawy8zyt98gaIFyxlYXDcmYBAPDLKRgcV6rofjre6vQE5w9JJvJCzeO$00$00$00$00'
+		],[60,'kpZ6BztVaRxqFJgReBRo7DJbZGihU1vtapEZCUKl71WfuZnvkR3a0Lt0zE42$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[78,'0yDVMy0C0szHFcpivQlv3zr2mCZ73hkptcdKsGB3QJTVbU6YoQxkTN53LRb0y0ficl2gBGkT8GQwXK$00$00$00$00'
+		],[19,'mMqTyHQyLKBDV8Qp9AH$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[5,'T3i7n$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[65,'6TdN7lGDBl2eZUtTvKrAWOYKVGwpDjYFL8k9PLUyfEuo6TrofmvKknxE8F5ukapUu$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[59,'OpnqOBeLn5UKAPyrwgAnaFfwTqwuwCMxIftCForzRmf60SIbgHs1p02d56T$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[77,'sZIJ21cSDLHrS36dI9NyqRTurkKIHuTDykMPc5FsPgySXtBNJcUiDnrYuBbQtFIzNT5PNa8bVlYmd$00$00$00$00$00'
+		],[35,'WUiJZ3fRk9o8fuqTxYw3hVbQ1x7RuGGbRlM$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
+		],[63,'DU0KnONtSxTzs12iqyRAcYDdWMR7JjAH61MXKla2ZjCmfQlBTl5GUeMeHxV2JBe$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00$00'
 		]]]]>
 </Data>
 <Data Format="Decorated">
 <Array DataType="STRING" Dimensions="10">
 <Element Index="[0]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="50"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="78"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['W2Cj892i23mffvcuKEGoxbAy0Au3FlHNsn3ylFjTr8wPRV59Fn']]>
+<![CDATA['9lK8WyQw5pRQjrGyWQykEUYGawy8zyt98gaIFyxlYXDcmYBAPDLKRgcV6rofjre6vQE5w9JJvJCzeO']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[1]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="3"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="60"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['7wz']]>
+<![CDATA['kpZ6BztVaRxqFJgReBRo7DJbZGihU1vtapEZCUKl71WfuZnvkR3a0Lt0zE42']]>
 </DataValueMember>
 </Structure>
 </Element>
@@ -1868,63 +1913,63 @@
 <Structure DataType="STRING">
 <DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="78"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['7YKxNTYp6sgISeUlIr7Yq0fTM2uDxcTDJyCOZKH4X4oXBob17ZvUVYjQBFhntmjcxkJ1JgT0W3jgWd']]>
+<![CDATA['0yDVMy0C0szHFcpivQlv3zr2mCZ73hkptcdKsGB3QJTVbU6YoQxkTN53LRb0y0ficl2gBGkT8GQwXK']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[3]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="9"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="19"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['ak1gWCNb4']]>
+<![CDATA['mMqTyHQyLKBDV8Qp9AH']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[4]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="52"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="5"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['tUsWHucprpfUkd0AhL0fXoXfh8JnHikvZQqm0PwPCArBOfKHpPBl']]>
+<![CDATA['T3i7n']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[5]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="74"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="65"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['1yrMrlmthniZ2vy0qnXOreGVWXP82FIQKupmZGtOpXRDCbxalu2Bo6VUp3eabfyWOSfGP8G4RI']]>
+<![CDATA['6TdN7lGDBl2eZUtTvKrAWOYKVGwpDjYFL8k9PLUyfEuo6TrofmvKknxE8F5ukapUu']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[6]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="6"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="59"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['502oi3']]>
+<![CDATA['OpnqOBeLn5UKAPyrwgAnaFfwTqwuwCMxIftCForzRmf60SIbgHs1p02d56T']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[7]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="44"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="77"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['468sza0SWbYnUg4JfYWvk9jKxpCmQM1s9xFHTSEtBHrl']]>
+<![CDATA['sZIJ21cSDLHrS36dI9NyqRTurkKIHuTDykMPc5FsPgySXtBNJcUiDnrYuBbQtFIzNT5PNa8bVlYmd']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[8]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="6"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="35"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['E65Us6']]>
+<![CDATA['WUiJZ3fRk9o8fuqTxYw3hVbQ1x7RuGGbRlM']]>
 </DataValueMember>
 </Structure>
 </Element>
 <Element Index="[9]">
 <Structure DataType="STRING">
-<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="13"/>
+<DataValueMember Name="LEN" DataType="DINT" Radix="Decimal" Value="63"/>
 <DataValueMember Name="DATA" DataType="STRING" Radix="ASCII">
-<![CDATA['qGqgaTzhWNg0g']]>
+<![CDATA['DU0KnONtSxTzs12iqyRAcYDdWMR7JjAH61MXKla2ZjCmfQlBTl5GUeMeHxV2JBe']]>
 </DataValueMember>
 </Structure>
 </Element>
@@ -2142,6 +2187,26 @@
 <Rung Number="8" Type="N">
 <Text>
 <![CDATA[XIC(test_msg2)MSG(Testmsg2);]]>
+</Text>
+</Rung>
+<Rung Number="9" Type="N">
+<Text>
+<![CDATA[ADD(TestProduce.d0,1,TestProduce.d0);]]>
+</Text>
+</Rung>
+<Rung Number="10" Type="N">
+<Text>
+<![CDATA[SUB(TestProduce.d1,1,TestProduce.d1);]]>
+</Text>
+</Rung>
+<Rung Number="11" Type="N">
+<Text>
+<![CDATA[ADD(TestProduceNoConnSts.D0,1,TestProduceNoConnSts.D0);]]>
+</Text>
+</Rung>
+<Rung Number="12" Type="N">
+<Text>
+<![CDATA[SUB(TestProduceNoConnSts.D1,1,TestProduceNoConnSts.D1);]]>
 </Text>
 </Rung>
 </RLLContent>

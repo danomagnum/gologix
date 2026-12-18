@@ -1,6 +1,7 @@
 package gologix
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 )
@@ -164,4 +165,33 @@ func TestPathBuilder(t *testing.T) {
 		})
 	}
 
+}
+
+func TestPathSegments(t *testing.T) {
+	tests := []struct {
+		name string
+		seg  Serializable
+		want []byte
+	}{
+		{"any device key", CIPElectronicKey{}, []byte{0x34, 0x04, 0, 0, 0, 0, 0, 0, 0, 0}},
+		{
+			"1769-L27ERM v35 key, compatible",
+			CIPElectronicKey{VendorID: 1, DeviceType: 0x0E, ProductCode: 151, MajorRev: 35 | 0x80, MinorRev: 11},
+			[]byte{0x34, 0x04, 0x01, 0x00, 0x0E, 0x00, 0x97, 0x00, 0xA3, 0x0B},
+		},
+		{"connection point 1", CIPConnectionPoint(1), []byte{0x2C, 0x01}},
+		{"connection point 255", CIPConnectionPoint(255), []byte{0x2C, 0xFF}},
+		{"connection point 256", CIPConnectionPoint(256), []byte{0x2D, 0x00, 0x00, 0x01}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.seg.Bytes()
+			if !bytes.Equal(got, tt.want) {
+				t.Errorf("Bytes() = % x, want % x", got, tt.want)
+			}
+			if tt.seg.Len() != len(tt.want) {
+				t.Errorf("Len() = %d, want %d", tt.seg.Len(), len(tt.want))
+			}
+		})
+	}
 }

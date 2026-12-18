@@ -6,9 +6,13 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -297,12 +301,13 @@ func TestConsumeWaitsForServer(t *testing.T) {
 
 // The forward open for tag HGC1 from Consume.pcapng, sent by a controller consuming a
 // 468 byte produced tag from slot 1 at a 2ms RPI. Starts after the 24 byte encapsulation header.
-//
-// We send the same request except for the connection path. The capture names the tag alone
-// (91 04 "HGC1"); we wrap it in class 0x69 instance 1 (20 69 24 01) and connection point 1 (2c 01),
-// which a v35 CompactLogix requires. So the item length is 0x42 instead of 0x3c and the path
-// size is 12 words instead of 9.
-const capturedConsumeForwardOpen = "000000000000030000000000b200" +
+// It names the tag alone in the connection path, the form for a tag without a CONNECTION_STATUS.
+const capturedConsumeForwardOpen = "000000000000030000000000b2003c005402200624010a05000000000e004dc20e00c80397b8d9390000000040420f000248d0070000d649810901013404000000000000000091044847433101801000000208ae000000000000000000000000"
+
+// The same request in the IO class form, for a tag starting with a CONNECTION_STATUS: the tag name is
+// wrapped in class 0x69 instance 1 (20 69 24 01) and connection point 1 (2c 01).
+// So the item length is 0x42 instead of 0x3c and the path size is 12 words instead of 9.
+const ioClassConsumeForwardOpen = "000000000000030000000000b200" +
 	"4200" + // unconnected data item length (capture: 3c00)
 	"5402200624010a05000000000e004dc20e00c80397b8d9390000000040420f000248d0070000d64981" +
 	"0c" + // connection path size in words (capture: 09)
@@ -314,35 +319,46 @@ const capturedConsumeForwardOpen = "000000000000030000000000b200" +
 	"01801000000208ae000000000000000000000000" // sockaddr item: port 2222
 
 func TestConsumeForwardOpenBytes(t *testing.T) {
-	client := NewClient("192.168.20.21")
-	client.VendorId = 0x03c8
-	client.SerialNumber = 0x39d9b897
-	path, err := ParsePath("1,1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name    string
+		ioClass bool
+		want    string
+	}{
+		{"IO class path", true, ioClassConsumeForwardOpen},
+		{"tag name path matches capture", false, capturedConsumeForwardOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient("192.168.20.21")
+			client.VendorId = 0x03c8
+			client.SerialNumber = 0x39d9b897
+			path, err := ParsePath("1,1")
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	connPath, err := consumeConnectionPath(path, "HGC1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := ConsumeOptions{RPI: 2 * time.Millisecond, Size: 468}.withDefaults()
-	fwd, err := newConsumeForwardOpen(client, 0xc24d000e, 0x000e, connPath, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	items := []CIPItem{
-		{Header: cipItemHeader{ID: cipItem_Null}},
-		fwd,
-		newSockAddrItem(cipItem_SockAddrInfo_TO, eipUDPPort),
-	}
-	got, err := serializeItems(items)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, _ := hex.DecodeString(capturedConsumeForwardOpen)
-	if !bytes.Equal(*got, want) {
-		t.Fatalf("forward open differs from capture\n got % x\nwant % x", *got, want)
+			connPath, err := consumeConnectionPath(path, "HGC1", tc.ioClass)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := ConsumeOptions{RPI: 2 * time.Millisecond, Size: 468}.withDefaults()
+			fwd, err := newConsumeForwardOpen(client, 0xc24d000e, 0x000e, connPath, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items := []CIPItem{
+				{Header: cipItemHeader{ID: cipItem_Null}},
+				fwd,
+				newSockAddrItem(cipItem_SockAddrInfo_TO, eipUDPPort),
+			}
+			got, err := serializeItems(items)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := hex.DecodeString(tc.want)
+			if !bytes.Equal(*got, want) {
+				t.Fatalf("forward open differs\n got % x\nwant % x", *got, want)
+			}
+		})
 	}
 }
 
@@ -367,6 +383,10 @@ func TestConsumeCodecSizes(t *testing.T) {
 		B int8
 	}]()
 	check("UDT with LINT", n, err, 16) // padded to 8 byte alignment
+	n, _, err = consumeCodec[[2]consumeTestUDT]()
+	check("UDT[2]", n, err, 24) // each element is a whole 12 byte UDT
+	n, _, err = consumeCodec[[3]struct{ A, B, C int8 }]()
+	check("UDT of 3 SINTs [3]", n, err, 12) // each element padded from 3 to 4 bytes
 
 	_, _, err = consumeCodec[[]int32]()
 	if err == nil {
@@ -421,5 +441,319 @@ func TestConsumeCodecConnectionStatus(t *testing.T) {
 		if got := binary.LittleEndian.Uint32(buf.Bytes()); got != c.status&3 {
 			t.Errorf("status 0x%08X packed to 0x%08X, want 0x%08X", c.status, got, c.status&3)
 		}
+	}
+}
+
+// fakeProducer is a minimal EtherNet/IP target for testing how Consume opens its connection.
+// It answers RegisterSession, Forward Open, and Forward Close, and rejects consume forward opens
+// whose connection path reject says to, the way a controller does when it doesn't like the path.
+type fakeProducer struct {
+	reject func(path []byte) bool
+
+	mu     sync.Mutex
+	opens  [][]byte // connection paths of every consume forward open, in order
+	closes [][]byte // connection paths of every forward close
+}
+
+func startFakeProducer(t *testing.T, reject func(path []byte) bool) (*fakeProducer, string) {
+	t.Helper()
+	p := &fakeProducer{reject: reject}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go p.serve(conn)
+		}
+	}()
+	return p, l.Addr().String()
+}
+
+func (p *fakeProducer) serve(conn net.Conn) {
+	defer conn.Close()
+	for {
+		var hdr eipHeader
+		if binary.Read(conn, binary.LittleEndian, &hdr) != nil {
+			return
+		}
+		body := make([]byte, hdr.Length)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return
+		}
+		var reply []byte
+		switch hdr.Command {
+		case cipCommandRegisterSession:
+			hdr.SessionHandle = 0x1234
+			reply = body
+		case cipCommandSendRRData:
+			reply = p.rrData(body)
+		default:
+			return
+		}
+		hdr.Length = uint16(len(reply))
+		hdr.Status = 0
+		binary.Write(conn, binary.LittleEndian, hdr)
+		conn.Write(reply)
+	}
+}
+
+// rrData answers an unconnected request. body is the interface handle, timeout, and items.
+func (p *fakeProducer) rrData(body []byte) []byte {
+	items, err := readItems(bytes.NewReader(body[6:]))
+	if err != nil || len(items) < 2 {
+		return nil
+	}
+	req := items[1].Data
+	svc := CIPService(req[0])
+	msg := req[2+int(req[1])*2:] // skip the connection manager path
+
+	ok := func(payload []byte) []byte { return fakeRRReply(svc, 0, 0, payload) }
+	switch svc {
+	case CIPService_ForwardOpen, CIPService_LargeForwardOpen:
+		// priority, ticks, O->T ID, T->O ID, serial, vendor, originator serial, multiplier, O->T RPI
+		const fixed = 1 + 1 + 4 + 4 + 2 + 2 + 4 + 4 + 4
+		paramSize := 2
+		if svc == CIPService_LargeForwardOpen {
+			paramSize = 4
+		}
+		trigger := msg[fixed+paramSize+4+paramSize]
+		pathLen := int(msg[fixed+paramSize+4+paramSize+1]) * 2
+		pathStart := fixed + paramSize + 4 + paramSize + 2
+		path := append([]byte(nil), msg[pathStart:pathStart+pathLen]...)
+
+		serial := msg[10:20] // serial, vendor, originator serial: echoed in the reply
+		if trigger == 0x81 {
+			p.mu.Lock()
+			p.opens = append(p.opens, path)
+			p.mu.Unlock()
+			if p.reject != nil && p.reject(path) {
+				// connection failure, extended status 0x0814, as a v35 CompactLogix answers
+				return fakeRRReply(svc, CIPStatus_ConnectionFailure, 0x0814, append(append([]byte(nil), serial...), 0, 0))
+			}
+		}
+		r := binary.LittleEndian.AppendUint32(nil, 0x0B0B0B0B)   // O->T ID
+		r = append(r, msg[6:10]...)                              // T->O ID as requested
+		r = append(r, serial...)                                 // serial, vendor, originator serial
+		r = append(r, msg[fixed-4:fixed]...)                     // O->T API = RPI
+		r = append(r, msg[fixed+paramSize:fixed+paramSize+4]...) // T->O API = RPI
+		r = append(r, 0, 0)                                      // application reply size, reserved
+		return ok(r)
+
+	case CIPService_ForwardClose:
+		pathLen := int(msg[10]) * 2
+		p.mu.Lock()
+		p.closes = append(p.closes, append([]byte(nil), msg[12:12+pathLen]...))
+		p.mu.Unlock()
+		return ok(append(append([]byte(nil), msg[2:10]...), 0, 0))
+	}
+	return fakeRRReply(svc, CIPStatus_ServiceNotSupported, 0, nil)
+}
+
+func fakeRRReply(svc CIPService, status CIPStatus, ext uint16, payload []byte) []byte {
+	data := []byte{byte(svc.AsResponse()), 0, byte(status), 0}
+	if ext != 0 {
+		data[3] = 1
+		data = binary.LittleEndian.AppendUint16(data, ext)
+	}
+	data = append(data, payload...)
+
+	b := make([]byte, 6) // interface handle and timeout
+	b = binary.LittleEndian.AppendUint16(b, 2)
+	b = binary.LittleEndian.AppendUint16(b, uint16(cipItem_Null))
+	b = binary.LittleEndian.AppendUint16(b, 0)
+	b = binary.LittleEndian.AppendUint16(b, uint16(cipItem_UnconnectedData))
+	b = binary.LittleEndian.AppendUint16(b, uint16(len(data)))
+	return append(b, data...)
+}
+
+func (p *fakeProducer) paths() (opens, closes [][]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([][]byte(nil), p.opens...), append([][]byte(nil), p.closes...)
+}
+
+func hasIOClass(path []byte) bool { return bytes.Contains(path, []byte{0x20, 0x69, 0x24, 0x01}) }
+
+// fakeConsumeSetup connects a client to a fake producer, ready to consume from it.
+func fakeConsumeSetup(t *testing.T, reject func([]byte) bool) (*fakeProducer, *Server, *Client, ConsumeOptions) {
+	t.Helper()
+	srv, _, _ := startLoopbackServer(t)
+	prod, addr := startFakeProducer(t, reject)
+	heartbeats, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { heartbeats.Close() })
+
+	client := NewClient(addr)
+	client.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	client.SocketTimeout = 2 * time.Second
+	if err := client.Connect(); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { client.Disconnect() })
+	return prod, srv, client, ConsumeOptions{producerUDPAddr: heartbeats.LocalAddr().String()}
+}
+
+// checkOpenedWith checks the fake producer saw exactly one forward open, whether it named the tag
+// through the IO class, and a forward close with the same path.
+func checkOpenedWith(t *testing.T, prod *fakeProducer, ioClass bool) {
+	t.Helper()
+	opens, closes := prod.paths()
+	if len(opens) != 1 || hasIOClass(opens[0]) != ioClass {
+		t.Fatalf("forward opens % x, want one with ioClass=%v", opens, ioClass)
+	}
+	if len(closes) != 1 || !bytes.Equal(closes[0], opens[0]) {
+		t.Fatalf("forward close path % x, want the path that opened: % x", closes, opens[0])
+	}
+}
+
+type consumeTestPlainUDT struct {
+	D0, D1 int32
+	F0, F1 float32
+}
+
+// A tag starting with CONNECTION_STATUS is named through the IO class; any other tag by name alone.
+// That's what both test PLCs accept, rejecting the other form with 0x0814.
+func TestConsumePathFollowsConnectionStatus(t *testing.T) {
+	t.Run("status", func(t *testing.T) {
+		prod, srv, client, opts := fakeConsumeSetup(t, func(p []byte) bool { return !hasIOClass(p) })
+		ctx, cancel := context.WithCancel(context.Background())
+		sub, err := Consume[consumeTestStatusUDT](ctx, client, srv, "Produced", opts)
+		if err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+		cancel()
+		waitClosed(t, sub)
+		checkOpenedWith(t, prod, true)
+	})
+	t.Run("no status", func(t *testing.T) {
+		prod, srv, client, opts := fakeConsumeSetup(t, hasIOClass)
+		ctx, cancel := context.WithCancel(context.Background())
+		sub, err := Consume[consumeTestPlainUDT](ctx, client, srv, "Produced", opts)
+		if err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+		cancel()
+		waitClosed(t, sub)
+		checkOpenedWith(t, prod, false)
+	})
+	t.Run("status as int32 with flag", func(t *testing.T) {
+		prod, srv, client, opts := fakeConsumeSetup(t, func(p []byte) bool { return !hasIOClass(p) })
+		opts.ConnectionStatus = true
+		ctx, cancel := context.WithCancel(context.Background())
+		sub, err := Consume[struct{ Status, D0, D1 int32 }](ctx, client, srv, "Produced", opts)
+		if err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+		cancel()
+		waitClosed(t, sub)
+		checkOpenedWith(t, prod, true)
+	})
+	for _, status := range []bool{true, false} {
+		t.Run(fmt.Sprintf("raw status=%v", status), func(t *testing.T) {
+			prod, srv, client, opts := fakeConsumeSetup(t, nil)
+			opts.ConnectionStatus = status
+			ctx, cancel := context.WithCancel(context.Background())
+			sub, err := ConsumeRaw(ctx, client, srv, "Produced", 8, opts)
+			if err != nil {
+				t.Fatalf("consume: %v", err)
+			}
+			cancel()
+			waitClosed(t, sub)
+			checkOpenedWith(t, prod, status)
+		})
+	}
+}
+
+func TestStartsWithConnectionStatus(t *testing.T) {
+	cases := []struct {
+		v    any
+		want bool
+	}{
+		{consumeTestStatusUDT{}, true},
+		{consumeTestPlainUDT{}, false},
+		{struct {
+			A int32
+			S lgxtypes.CONNECTION_STATUS
+		}{}, false}, // only the first member counts
+		{struct{}{}, false},
+		{int32(0), false},
+		{[2]consumeTestStatusUDT{}, false},
+	}
+	for _, c := range cases {
+		if got := startsWithConnectionStatus(reflect.TypeOf(c.v)); got != c.want {
+			t.Errorf("%T: got %v, want %v", c.v, got, c.want)
+		}
+	}
+}
+
+// A rejected forward open isn't retried, and the error says what's likely wrong.
+func TestConsumeWrongPathRejected(t *testing.T) {
+	prod, srv, client, opts := fakeConsumeSetup(t, func([]byte) bool { return true })
+	_, err := Consume[consumeTestPlainUDT](context.Background(), client, srv, "Produced", opts)
+	if err == nil {
+		t.Fatal("consume succeeded, want the forward open rejected")
+	}
+	var cipErr *CIPError
+	if !errors.As(err, &cipErr) || cipErr.Extended != 0x0814 {
+		t.Fatalf("err = %v, want it to wrap the controller's CIPError with extended status 0x0814", err)
+	}
+	if !strings.Contains(err.Error(), "CONNECTION_STATUS") {
+		t.Errorf("err = %v, want a hint about CONNECTION_STATUS", err)
+	}
+	if opens, _ := prod.paths(); len(opens) != 1 {
+		t.Fatalf("got %d forward opens, want 1", len(opens))
+	}
+	srv.consumersMu.Lock()
+	n := len(srv.consumers)
+	srv.consumersMu.Unlock()
+	if n != 0 {
+		t.Fatalf("server still has %d consumers registered after the failed consume", n)
+	}
+}
+
+// Arrays of UDTs decode element by element with Unpack, like Read does for a slice of structs,
+// so packed BOOLs and padding inside each element come out right.
+func TestConsumeCodecUDTArray(t *testing.T) {
+	want := [2]consumeTestUDT{
+		{A: 1, B: 1.5, C: true, D: -2},
+		{A: 3, B: -4.25, C: false, D: 500},
+	}
+	b := append(packUDT(t, want[0]), packUDT(t, want[1])...)
+
+	size, decode, err := consumeCodec[[2]consumeTestUDT]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != size {
+		t.Fatalf("packed %d bytes, codec size %d", len(b), size)
+	}
+	got, err := decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	// the same works for a UDT whose elements need padding at the end.
+	type sints struct{ A, B, C int8 }
+	_, decode3, err := consumeCodec[[2]sints]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got3, err := decode3([]byte{1, 2, 3, 0, 4, 5, 6, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want3 := [2]sints{{1, 2, 3}, {4, 5, 6}}; got3 != want3 {
+		t.Fatalf("got %+v, want %+v", got3, want3)
 	}
 }

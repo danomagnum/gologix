@@ -5,6 +5,17 @@ import (
 	"fmt"
 )
 
+// cipStatusError is returned when the device answers a request with a bad CIP status.
+// It keeps the message the library has always used and unwraps to the *CIPError, so
+// callers can use errors.As to tell a rejected request from a lost connection.
+type cipStatusError struct {
+	msg string
+	cip *CIPError
+}
+
+func (e *cipStatusError) Error() string { return e.msg }
+func (e *cipStatusError) Unwrap() error { return e.cip }
+
 // Represents a CIP error.
 type CIPError struct {
 	Code     byte
