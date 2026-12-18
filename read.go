@@ -495,8 +495,8 @@ func (client *Client) ReadSingleWithContext(ctx context.Context, tag string, dat
 		}
 		items[1].Data = merged
 		items[1].Pos = 0
-	} else if hdr2.Status[1] != 0 {
-		return nil, fmt.Errorf("read of %s returned status %v", tag, CIPStatus(hdr2.Status[1]))
+	} else if err := hdr2.statusError("read of " + tag); err != nil {
+		return nil, err
 	}
 
 	if hdr2.Type == CIPTypeStruct {
@@ -944,12 +944,19 @@ func (client *Client) readList(ctx context.Context, tags []tagDesc) ([]any, erro
 	if err != nil {
 		return nil, fmt.Errorf("problem reading reply header padding byte. %w", err)
 	}
-	reply_hdr.Status, err = rItem.Uint16()
+	status, err := rItem.Byte()
 	if err != nil {
 		return nil, fmt.Errorf("problem reading reply header status. %w", err)
 	}
-	if reply_hdr.Status != uint16(CIPStatus_OK) {
-		return nil, fmt.Errorf("service returned status %v", CIPStatus(reply_hdr.Status))
+	reply_hdr.Status = CIPStatus(status)
+	reply_hdr.ExtStatusSize, err = rItem.Byte()
+	if err != nil {
+		return nil, fmt.Errorf("problem reading reply header extended status size. %w", err)
+	}
+	// a multiple service reply reports 0x1E (embedded service error) when any one read failed. Its
+	// replies are still there, and the loop below says which read failed and why.
+	if reply_hdr.Status != CIPStatus_OK && reply_hdr.Status != CIPStatus_EmbeddedServiceError {
+		return nil, newCIPStatusError("multiple service request", reply_hdr.Status, readCIPExtStatus(&rItem, reply_hdr.ExtStatusSize))
 	}
 	reply_hdr.Reply_Count, err = rItem.Uint16()
 	if err != nil {
@@ -980,8 +987,12 @@ func (client *Client) readList(ctx context.Context, tags []tagDesc) ([]any, erro
 			return nil, fmt.Errorf("wasn't a response service. Got %v", rHdr.Service)
 		}
 		rHdr.Service = rHdr.Service.UnResponse()
-		if rHdr.Status != uint16(CIPStatus_OK) {
-			return nil, fmt.Errorf("problem reading %v. Status %v", tags[i], rHdr.Status)
+		if rHdr.Status != CIPStatus_OK {
+			var ext []uint16
+			if rHdr.ExtStatusSize > 0 {
+				ext = []uint16{uint16(rHdr.Type) | uint16(rHdr.Reserved2)<<8}
+			}
+			return nil, newCIPStatusError(fmt.Sprintf("read of %v", tags[i].TagName), rHdr.Status, ext)
 		}
 		if tags[i].Elements == 1 {
 			if tags[i].TagType == CIPTypeBOOL && rHdr.Type != CIPTypeBOOL && iois[i].BitAccess {
@@ -1099,16 +1110,18 @@ type msgMultiReadResultHeader struct {
 	SequenceCount uint16
 	Service       CIPService
 	Reserved      byte
-	Status        uint16
+	Status        CIPStatus
+	ExtStatusSize byte
 	Reply_Count   uint16
 }
 
 type msgMultiReadResult struct {
-	Service   CIPService
-	Reserved  byte
-	Status    uint16
-	Type      CIPType
-	Reserved2 byte
+	Service       CIPService
+	Reserved      byte
+	Status        CIPStatus
+	ExtStatusSize byte // with a bad status, the extended status word sits where Type and Reserved2 would be
+	Type          CIPType
+	Reserved2     byte
 }
 
 // ReadMap reads multiple tags efficiently using a map where keys are tag names and values define the expected types.
@@ -1234,7 +1247,7 @@ func (client *Client) readFragmented(ctx context.Context, ioi *tagIOI, elements 
 			return accumulated.Bytes(), nil
 		}
 		if status != byte(CIPStatus_PartialTransfer) {
-			return nil, fmt.Errorf("FragRead at offset %d returned status %v", offset, CIPStatus(status))
+			return nil, newCIPStatusError(fmt.Sprintf("FragRead at offset %d", offset), CIPStatus(status), nil)
 		}
 	}
 }

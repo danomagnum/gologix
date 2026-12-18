@@ -175,16 +175,14 @@ func (srv *Server) Serve(tcpListener net.Listener, udpListener net.PacketConn) e
 		srv.endConsumers(ErrServerClosed)
 		return ErrServerClosed
 	}
-	final_err := newMultiError(err)
-
-	err = srv.TCPListener.Close()
-	if err != nil {
-		final_err.Add(fmt.Errorf("err on tcp close: %w", err))
+	errs := []error{err}
+	if err := srv.TCPListener.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("err on tcp close: %w", err))
 	}
-	err = srv.UDPListener.Close()
-	if err != nil {
-		final_err.Add(fmt.Errorf("err on udp close: %w", err))
+	if err := srv.UDPListener.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("err on udp close: %w", err))
 	}
+	final_err := errors.Join(errs...)
 	srv.endConsumers(final_err)
 
 	return final_err

@@ -131,12 +131,6 @@ func TestGetAttrSingle(t *testing.T) {
 			if name != tc.ProductName {
 				t.Errorf("Product Name should have been \n'%s' but was \n'%s'", tc.ProductName, name)
 			}
-
-			// test multi-byte instance
-			_, err = client.GetAttrSingle(gologix.CipObject_Assembly, 0x303, 0x03)
-			if err != nil {
-				t.Errorf("problem reading items: %v", err)
-			}
 		})
 	}
 

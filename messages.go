@@ -74,7 +74,20 @@ type msgCIPResultHeader struct {
 type msgCIPReadResultData struct {
 	SequenceCounter uint16
 	Service         CIPService
-	Status          [3]byte
+	Status          [3]byte // reserved, general status, additional status size in words
 	Type            CIPType
 	Unknown         byte
+}
+
+// statusError returns the error for a bad general status. When the reply carries an extended status
+// word it sits where Type and Unknown would be.
+func (h msgCIPReadResultData) statusError(what string) error {
+	if CIPStatus(h.Status[1]) == CIPStatus_OK {
+		return nil
+	}
+	var ext []uint16
+	if h.Status[2] > 0 {
+		ext = []uint16{uint16(h.Type) | uint16(h.Unknown)<<8}
+	}
+	return newCIPStatusError(what, CIPStatus(h.Status[1]), ext)
 }

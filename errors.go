@@ -1,13 +1,14 @@
 package gologix
 
 import (
-	"errors"
+	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // cipStatusError is returned when the device answers a request with a bad CIP status.
-// It keeps the message the library has always used and unwraps to the *CIPError, so
-// callers can use errors.As to tell a rejected request from a lost connection.
+// errors.As finds a *CIPError in it (the general and first extended status), or a CIPStatusError,
+// so callers can tell a rejected request from a lost connection.
 type cipStatusError struct {
 	msg string
 	cip *CIPError
@@ -15,6 +16,37 @@ type cipStatusError struct {
 
 func (e *cipStatusError) Error() string { return e.msg }
 func (e *cipStatusError) Unwrap() error { return e.cip }
+
+// As lets errors.As fill in a CIPStatusError too, which GenericCIPMessage has always returned.
+func (e *cipStatusError) As(target any) bool {
+	t, ok := target.(*CIPStatusError)
+	if ok {
+		*t = CIPStatusError{Expected: CIPStatus_OK, Status: CIPStatus(e.cip.Code), Extended: e.cip.Extended}
+	}
+	return ok
+}
+
+// newCIPStatusError builds the error for a reply whose general status isn't OK. ext is the
+// additional status words that followed it, if any. what says which request it was.
+func newCIPStatusError(what string, status CIPStatus, ext []uint16) error {
+	e := &cipStatusError{cip: &CIPError{Code: byte(status)}}
+	e.msg = fmt.Sprintf("%s: CIP status 0x%02X (%v)", what, byte(status), status)
+	if len(ext) > 0 {
+		e.cip.Extended = ext[0]
+		e.msg += fmt.Sprintf(", extended status 0x%04X", ext[0])
+	}
+	return e
+}
+
+// readCIPExtStatus reads the additional status words that follow a reply's general status. words
+// is the additional status size from the reply header.
+func readCIPExtStatus(r io.Reader, words byte) []uint16 {
+	ext := make([]uint16, words)
+	if binary.Read(r, binary.LittleEndian, ext) != nil {
+		return nil // the reply is cut short. The general status still says what went wrong.
+	}
+	return ext
+}
 
 // Represents a CIP error.
 type CIPError struct {
@@ -82,49 +114,4 @@ func (err *CIPError) Error() string {
 	}
 
 	return ec + "Unknown Error"
-}
-
-func newMultiError(err error) multiError {
-	if err != nil {
-		return multiError{[]error{err}}
-	}
-	return multiError{[]error{}}
-}
-
-// combine multiple errors together.
-type multiError struct {
-	errs []error
-}
-
-func (e *multiError) Add(err error) {
-	e.errs = append(e.errs, err)
-}
-
-func (e multiError) Error() string {
-	err_str := ""
-	for i := range e.errs {
-		err_str = fmt.Sprintf("%s: %s", err_str, e.errs[i])
-	}
-	return err_str
-}
-
-func (e multiError) Unwrap() error {
-	if len(e.errs) > 2 {
-		e.errs = e.errs[1:]
-		return e
-	}
-	if len(e.errs) == 2 {
-		return e.errs[1]
-	}
-	if len(e.errs) == 1 {
-		return e.errs[0]
-	}
-	return nil
-}
-
-func (e multiError) Is(target error) bool {
-	if len(e.errs) == 0 {
-		return false
-	}
-	return errors.Is(e.errs[0], target)
 }

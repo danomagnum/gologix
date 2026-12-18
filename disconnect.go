@@ -68,10 +68,6 @@ func (client *Client) Disconnect() error {
 
 	client.stopKeepAlive()
 
-	items := make([]CIPItem, 2)
-	items[0] = CIPItem{} // null item
-	items[1] = CIPItem{Header: cipItemHeader{ID: cipItem_UnconnectedData}}
-
 	path, err := Serialize(
 		client.Controller.Path,
 		CipObject_MessageRouter,
@@ -82,53 +78,10 @@ func (client *Client) Disconnect() error {
 		return fmt.Errorf("error serializing path: %w", err)
 	}
 
-	msg := msgCipUnRegister{
-		Service:                CIPService_ForwardClose,
-		CipPathSize:            0x02,
-		ClassType:              cipClass_8bit,
-		Class:                  0x06,
-		InstanceType:           cipInstance_8bit,
-		Instance:               0x01,
-		Priority:               0x0A,
-		TimeoutTicks:           0x0E,
-		ConnectionSerialNumber: client.ConnectionSerialNumber,
-		VendorID:               client.VendorId,
-		OriginatorSerialNumber: client.SerialNumber,
-		PathSize:               byte(path.Len() / 2),
-		Reserved:               0x00,
-	}
-
-	err = items[1].Serialize(msg)
+	// if the controller doesn't hear this, it drops the connection once it times out, so just log a failure.
+	err = client.sendForwardClose(context.Background(), client.ConnectionSerialNumber, 0x0E, path.Bytes())
 	if err != nil {
-		return fmt.Errorf("error serializing disconnect msg: %w", err)
-	}
-	err = items[1].Serialize(path)
-	if err != nil {
-		return fmt.Errorf("error serializing disconnect path: %w", err)
-	}
-
-	itemData, err := serializeItems(items)
-	if err != nil {
-		client.Logger.Error(
-			"unable to serialize itemData. Forcing connection closed",
-			slog.Any("err", err),
-		)
-	} else {
-		header, data, err := client.send_recv_data(context.Background(), cipCommandSendRRData, itemData)
-		if err != nil {
-			client.Logger.Error(
-				"error sending disconnect request",
-				slog.Any("err", err),
-			)
-		} else {
-			_, err = client.parseResponse(&header, data)
-			if err != nil {
-				client.Logger.Error(
-					"error parsing disconnect response",
-					slog.Any("err", err),
-				)
-			}
-		}
+		client.Logger.Error("forward close failed. Forcing connection closed", slog.Any("err", err))
 	}
 
 	err = client.conn.Close()
@@ -138,6 +91,48 @@ func (client *Client) Disconnect() error {
 
 	client.Logger.Info("successfully disconnected from controller")
 	return nil
+}
+
+// sendForwardClose closes the connection a forward open with this serial number and connection path
+// opened. timeoutTicks is the unconnected request timeout, in ticks of the 0x0A priority/tick time.
+func (client *Client) sendForwardClose(ctx context.Context, serial uint16, timeoutTicks byte, connPath []byte) error {
+	items := make([]CIPItem, 2)
+	items[0] = CIPItem{Header: cipItemHeader{ID: cipItem_Null}}
+	items[1] = CIPItem{Header: cipItemHeader{ID: cipItem_UnconnectedData}}
+
+	msg := msgCipUnRegister{
+		Service:                CIPService_ForwardClose,
+		CipPathSize:            0x02,
+		ClassType:              cipClass_8bit,
+		Class:                  byte(CipObject_ConnectionManager),
+		InstanceType:           cipInstance_8bit,
+		Instance:               0x01,
+		Priority:               0x0A,
+		TimeoutTicks:           timeoutTicks,
+		ConnectionSerialNumber: serial,
+		VendorID:               client.VendorId,
+		OriginatorSerialNumber: client.SerialNumber,
+		PathSize:               byte(len(connPath) / 2),
+	}
+	err := items[1].Serialize(msg)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close: %w", err)
+	}
+	_, err = items[1].Write(connPath)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close path: %w", err)
+	}
+
+	itemData, err := serializeItems(items)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close: %w", err)
+	}
+	header, data, err := client.send_recv_data(ctx, cipCommandSendRRData, itemData)
+	if err != nil {
+		return err
+	}
+	_, err = client.parseResponse(&header, data)
+	return err
 }
 
 type msgCipUnRegister struct {

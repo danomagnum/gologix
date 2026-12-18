@@ -411,15 +411,9 @@ func consumeProducerAddr(client *Client, opts ConsumeOptions) (*net.UDPAddr, err
 	return a, nil
 }
 
-// network connection parameters for a standard forward open
+// network connection parameters for one direction of a consume's forward open.
 func consumeConnParams(size int) uint16 {
-	const (
-		fixedSize      = 0 << 9
-		priorityHigh   = 2 << 10 // "scheduled"
-		pointToPoint   = 2 << 13
-		redundantOwner = 0 << 15
-	)
-	return uint16(redundantOwner | pointToPoint | priorityHigh | fixedSize | size)
+	return connParams{Type: connTypePointToPoint, Priority: connPriorityScheduled, Size: size}.standard()
 }
 
 // newConsumeForwardOpen builds the forward open request for a consumed tag. It matches what a
@@ -476,67 +470,16 @@ func newSockAddrItem(id CIPItemID, port uint16) CIPItem {
 // consumeForwardOpen sends the forward open and returns the O->T connection ID the producer
 // picked, which our heartbeats have to carry.
 func (client *Client) consumeForwardOpen(ctx context.Context, fwd CIPItem) (uint32, error) {
-	items := []CIPItem{
-		{Header: cipItemHeader{ID: cipItem_Null}},
-		fwd,
-		newSockAddrItem(cipItem_SockAddrInfo_TO, eipUDPPort),
-	}
-	itemData, err := serializeItems(items)
+	reply, err := client.sendForwardOpen(ctx, fwd, newSockAddrItem(cipItem_SockAddrInfo_TO, eipUDPPort))
 	if err != nil {
 		return 0, err
-	}
-	header, data, err := client.send_recv_data(ctx, cipCommandSendRRData, itemData)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := client.parseResponse(&header, data)
-	if err != nil {
-		return 0, err
-	}
-	reply := msgCipForwardOpenReply{}
-	err = resp[1].DeSerialize(&reply)
-	if err != nil {
-		return 0, fmt.Errorf("error deserializing forward open reply: %w", err)
 	}
 	return reply.OtNetworkConnectionId, nil
 }
 
 // consumeForwardClose closes a consumed tag connection.
 func (client *Client) consumeForwardClose(ctx context.Context, serial uint16, connPath []byte) error {
-	items := make([]CIPItem, 2)
-	items[0] = CIPItem{Header: cipItemHeader{ID: cipItem_Null}}
-	items[1] = CIPItem{Header: cipItemHeader{ID: cipItem_UnconnectedData}}
-
-	msg := msgCipUnRegister{
-		Service:                CIPService_ForwardClose,
-		CipPathSize:            0x02,
-		ClassType:              cipClass_8bit,
-		Class:                  byte(CipObject_ConnectionManager),
-		InstanceType:           cipInstance_8bit,
-		Instance:               0x01,
-		Priority:               0x0A,
-		TimeoutTicks:           0x05,
-		ConnectionSerialNumber: serial,
-		VendorID:               client.VendorId,
-		OriginatorSerialNumber: client.SerialNumber,
-		PathSize:               byte(len(connPath) / 2),
-	}
-	err := items[1].Serialize(msg)
-	if err != nil {
-		return err
-	}
-	items[1].Write(connPath)
-
-	itemData, err := serializeItems(items)
-	if err != nil {
-		return err
-	}
-	header, data, err := client.send_recv_data(ctx, cipCommandSendRRData, itemData)
-	if err != nil {
-		return err
-	}
-	_, err = client.parseResponse(&header, data)
-	return err
+	return client.sendForwardClose(ctx, serial, 0x05, connPath)
 }
 
 // consumedPacket is a UDP packet the server routed to a consumer.

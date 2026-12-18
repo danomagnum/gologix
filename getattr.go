@@ -10,7 +10,16 @@ type cipAttributeResponseHdr struct {
 	SequenceCount   uint16
 	ResponseService CIPService
 	_               byte
-	Status          uint16
+	Status          CIPStatus
+	ExtStatusSize   byte // number of extended status words that follow
+}
+
+// statusError returns the error for a bad status in the reply, reading its extended status from item.
+func (h cipAttributeResponseHdr) statusError(what string, item *CIPItem) error {
+	if h.Status == CIPStatus_OK {
+		return nil
+	}
+	return newCIPStatusError(what, h.Status, readCIPExtStatus(item, h.ExtStatusSize))
 }
 
 // GetAttrSingle retrieves a single attribute value from a specified CIP object.
@@ -160,8 +169,9 @@ func (client *Client) GetAttrSingle(class CIPClass, instance CIPInstance, attr C
 	if err != nil {
 		return nil, fmt.Errorf("couldn't read response header. %w", err)
 	}
-	//dat := make([]byte, hdr.Length-26)
-	//items[1].DeSerialize(&dat)
+	if err := resphdr.statusError("get attribute single", &items[1]); err != nil {
+		return &items[1], err
+	}
 	return &items[1], nil
 }
 
@@ -307,8 +317,8 @@ func (client *Client) GetAttrList(class CIPClass, instance CIPInstance, attrs ..
 	if err != nil {
 		return nil, fmt.Errorf("couldn't read response header. %w", err)
 	}
-	if respHdr.Status != uint16(CIPStatus_OK) {
-		return &items[1], fmt.Errorf("response header has status 0x%X (%v)", respHdr.Status, CIPStatus(respHdr.Status))
+	if err := respHdr.statusError("get attribute list", &items[1]); err != nil {
+		return &items[1], err
 	}
 
 	// There is a count before there is any result data - we'll remove that here.
@@ -322,10 +332,15 @@ func (client *Client) GetAttrList(class CIPClass, instance CIPInstance, attrs ..
 
 }
 
+// CIPStatusError is a reply with a bad CIP status. errors.As finds one in any error the client
+// returns for a bad status, as well as a *CIPError.
 type CIPStatusError struct {
 	Expected CIPStatus
 	Status   CIPStatus
+	Extended uint16 // first extended status word, if the reply had one
 }
+
+func (e CIPStatusError) Unwrap() error { return &CIPError{Code: byte(e.Status), Extended: e.Extended} }
 
 func (e CIPStatusError) Error() string {
 	return fmt.Sprintf("CIP status error: expected 0x%X (%v), got 0x%X (%v)", e.Expected, e.Expected, int16(e.Status), e.Status)
@@ -487,12 +502,19 @@ func (client *Client) GenericCIPMessageWithContext(ctx context.Context, service 
 	if CIPService(s_response).UnResponse() != service {
 		return nil, fmt.Errorf("expected service response 0x%X but got 0x%X", service, CIPService(s_response).UnResponse())
 	}
-	status, err := items[1].Int16()
+	status, err := items[1].Byte()
 	if err != nil {
-		return nil, fmt.Errorf("problem getting resposne status: %w", err)
+		return nil, fmt.Errorf("problem getting response status: %w", err)
 	}
-	if status != 0 {
-		err := CIPStatusError{Expected: 0, Status: CIPStatus(status)}
+	extSize, err := items[1].Byte()
+	if err != nil {
+		return nil, fmt.Errorf("problem getting response extended status size: %w", err)
+	}
+	if status != byte(CIPStatus_OK) {
+		err := CIPStatusError{Expected: CIPStatus_OK, Status: CIPStatus(status)}
+		if ext := readCIPExtStatus(&items[1], extSize); len(ext) > 0 {
+			err.Extended = ext[0]
+		}
 		return &items[1], err
 	}
 
