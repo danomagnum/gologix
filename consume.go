@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sync"
 	"time"
+
+	"github.com/danomagnum/gologix/lgxtypes"
 )
 
 // Consuming produced tags
@@ -77,6 +79,15 @@ type ConsumeOptions struct {
 	// alignment Logix uses for UDTs, so it only needs setting when that guess is wrong.
 	Size int
 
+	// ConnectionStatus says the produced tag is a UDT whose first member is a CONNECTION_STATUS.
+	// The controller only accepts a forward open whose connection path matches: such tags are named
+	// through the produced/consumed tag object (class 0x69), other tags by name alone. The wrong
+	// one is rejected with extended status 0x0814.
+	//
+	// Consume[T] sets it when T's first field is an lgxtypes.CONNECTION_STATUS, so it only needs
+	// setting for ConsumeRaw, or for a T that holds the status as some other type.
+	ConnectionStatus bool
+
 	// overrides where heartbeats are sent. Only used by tests running everything on localhost.
 	producerUDPAddr string
 }
@@ -142,6 +153,7 @@ func (s *Subscription[T]) Done() <-chan struct{} {
 
 // ConsumeRaw opens a consumed tag connection for a produced tag of size bytes and delivers the raw
 // data. Consume[T] is built on this; use it directly when you'd rather decode the bytes yourself.
+// If the tag is a UDT starting with a CONNECTION_STATUS member, set opts.ConnectionStatus.
 //
 // The client must be able to connect (it is connected automatically if AutoConnect is set).
 // The server must be serving, or about to be: ConsumeRaw waits for it to open its listeners.
@@ -158,8 +170,13 @@ func ConsumeRaw(ctx context.Context, client *Client, srv *Server, tag string, si
 // Consume opens a consumed tag connection and decodes every packet of produced data into a T.
 //
 // T must match the produced tag's layout: a struct for a UDT (using the same rules as ReadPacked,
-// so packed BOOLs work), or an atomic type or array for atomic tags. If the UDT starts with a
-// CONNECTION_STATUS member, T must include it.
+// so packed BOOLs work), or an atomic type or array for atomic tags.
+//
+// If the produced UDT starts with a CONNECTION_STATUS member, the controller expects a different
+// connection path, so Consume has to know about it. Either make the first field of T an
+// lgxtypes.CONNECTION_STATUS, which Consume detects, or, if T holds the status some other way (a
+// plain int32, say), set opts.ConnectionStatus. Get this wrong and the controller rejects the
+// connection with extended status 0x0814.
 //
 // See ConsumeRaw for how the client, server, and context are used.
 func Consume[T any](ctx context.Context, client *Client, srv *Server, tag string, opts ConsumeOptions) (*Subscription[T], error) {
@@ -170,12 +187,19 @@ func Consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 	if opts.Size == 0 {
 		opts.Size = size
 	}
+	opts.ConnectionStatus = opts.ConnectionStatus || startsWithConnectionStatus(reflect.TypeOf((*T)(nil)).Elem())
 	return consume(ctx, client, srv, tag, opts, func(p ConsumedData) (T, error) {
 		return decode(p.Data)
 	})
 }
 
-// consumeCodec works out the wire size of T and how to decode it.
+// consumeCodec works out the wire size of T and how to decode it, using the same decoding as Read:
+// Unpack for structs (so packed BOOLs and alignment match), and a little endian binary read for
+// atomic types and arrays of them.
+//
+// Read never needs a size up front because the controller says how much data it sent. A forward
+// open does, so the one thing here Read doesn't do is work out a struct's size the way Logix lays
+// out a UDT.
 func consumeCodec[T any]() (int, func([]byte) (T, error), error) {
 	var zero T
 	t := reflect.TypeOf(zero)
@@ -183,15 +207,11 @@ func consumeCodec[T any]() (int, func([]byte) (T, error), error) {
 		return 0, nil, fmt.Errorf("can't consume into an interface type")
 	}
 
-	if t.Kind() == reflect.Struct {
-		n, err := Pack(&bytes.Buffer{}, zero)
+	switch {
+	case t.Kind() == reflect.Struct:
+		n, err := udtSize(t)
 		if err != nil {
-			return 0, nil, fmt.Errorf("can't work out the size of %v: %w", t, err)
-		}
-		// Logix pads UDTs out to their alignment, which is at least 4 bytes.
-		align := max(cipPack{}.Align(t), 4)
-		if rem := n % align; rem != 0 {
-			n += align - rem
+			return 0, nil, err
 		}
 		decode := func(b []byte) (T, error) {
 			var v T
@@ -199,6 +219,25 @@ func consumeCodec[T any]() (int, func([]byte) (T, error), error) {
 			return v, err
 		}
 		return n, decode, nil
+
+	case t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Struct:
+		// an array of UDTs is each element laid out as a UDT, one after the other.
+		elemSize, err := udtSize(t.Elem())
+		if err != nil {
+			return 0, nil, err
+		}
+		decode := func(b []byte) (T, error) {
+			var v T
+			arr := reflect.ValueOf(&v).Elem()
+			for i := 0; i < arr.Len(); i++ {
+				_, err := Unpack(bytes.NewReader(b[i*elemSize:(i+1)*elemSize]), arr.Index(i).Addr().Interface())
+				if err != nil {
+					return v, fmt.Errorf("element %d: %w", i, err)
+				}
+			}
+			return v, nil
+		}
+		return t.Len() * elemSize, decode, nil
 	}
 
 	n := binary.Size(zero)
@@ -211,6 +250,26 @@ func consumeCodec[T any]() (int, func([]byte) (T, error), error) {
 		return v, err
 	}
 	return n, decode, nil
+}
+
+// startsWithConnectionStatus reports whether t is a struct whose first field is a CONNECTION_STATUS.
+func startsWithConnectionStatus(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && t.NumField() > 0 &&
+		t.Field(0).Type == reflect.TypeOf(lgxtypes.CONNECTION_STATUS{})
+}
+
+// udtSize is the size of struct type t when it's laid out as a Logix UDT: what Pack writes for it,
+// padded out to the UDT's alignment, which is at least 4 bytes.
+func udtSize(t reflect.Type) (int, error) {
+	n, err := Pack(&bytes.Buffer{}, reflect.Zero(t).Interface())
+	if err != nil {
+		return 0, fmt.Errorf("can't work out the size of %v: %w", t, err)
+	}
+	align := max(cipPack{}.Align(t), 4)
+	if rem := n % align; rem != 0 {
+		n += align - rem
+	}
+	return n, nil
 }
 
 func consume[T any](ctx context.Context, client *Client, srv *Server, tag string, opts ConsumeOptions, decode func(ConsumedData) (T, error)) (*Subscription[T], error) {
@@ -234,11 +293,6 @@ func consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 		return nil, fmt.Errorf("consume %s: %w", tag, err)
 	}
 
-	connPath, err := consumeConnectionPath(client.Controller.Path, tag)
-	if err != nil {
-		return nil, fmt.Errorf("consume %s: %w", tag, err)
-	}
-
 	producer, err := consumeProducerAddr(client, opts)
 	if err != nil {
 		return nil, fmt.Errorf("consume %s: %w", tag, err)
@@ -251,16 +305,10 @@ func consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 	}
 	toID := srv.registerConsumer(c)
 
-	serial := uint16(client.sequenceNumber.Add(1))
-	fwd, err := newConsumeForwardOpen(client, toID, serial, connPath, opts)
+	otID, serial, connPath, err := consumeOpen(ctx, client, toID, tag, opts)
 	if err != nil {
 		srv.unregisterConsumer(toID)
 		return nil, fmt.Errorf("consume %s: %w", tag, err)
-	}
-	otID, err := client.consumeForwardOpen(ctx, fwd)
-	if err != nil {
-		srv.unregisterConsumer(toID)
-		return nil, fmt.Errorf("consume %s: forward open failed: %w", tag, err)
 	}
 
 	out := make(chan T, 1)
@@ -290,7 +338,34 @@ func consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 	return sub, nil
 }
 
-// consumeConnectionPath builds the forward open connection path for a produced tag:
+// consumeOpen sends the forward open for a consumed tag. It returns the producer's O->T connection
+// ID, and the serial number and path of the forward open, which the forward close has to repeat.
+func consumeOpen(ctx context.Context, client *Client, toID uint32, tag string, opts ConsumeOptions) (otID uint32, serial uint16, connPath []byte, err error) {
+	connPath, err = consumeConnectionPath(client.Controller.Path, tag, opts.ConnectionStatus)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	serial = uint16(client.sequenceNumber.Add(1))
+	fwd, err := newConsumeForwardOpen(client, toID, serial, connPath, opts)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	otID, err = client.consumeForwardOpen(ctx, fwd)
+	if err != nil {
+		var cipErr *CIPError
+		if errors.As(err, &cipErr) && cipErr.Extended == 0x0814 {
+			if opts.ConnectionStatus {
+				return 0, 0, nil, fmt.Errorf("forward open failed: %w (the tag may not start with a CONNECTION_STATUS member)", err)
+			}
+			return 0, 0, nil, fmt.Errorf("forward open failed: %w (if the tag starts with a CONNECTION_STATUS member, it has to be consumed with one)", err)
+		}
+		return 0, 0, nil, fmt.Errorf("forward open failed: %w", err)
+	}
+	return otID, serial, connPath, nil
+}
+
+// consumeConnectionPath builds the forward open connection path for a produced tag. With ioClass,
+// for a tag whose UDT starts with a CONNECTION_STATUS member:
 //
 //	route to the controller          e.g. 01 00 (backplane, slot 0)
 //	electronic key                   34 04 + 8 zero bytes: matches any device
@@ -298,22 +373,30 @@ func consume[T any](ctx context.Context, client *Client, srv *Server, tag string
 //	tag name                         91 <len> <name> [pad]
 //	connection point 1               2C 01
 //
-// Without the class 0x69 and connection point segments a v35 CompactLogix rejects the
-// forward open with extended status 0x0814, though some controllers accept the tag name alone.
-func consumeConnectionPath(route *bytes.Buffer, tag string) ([]byte, error) {
+// Without ioClass, for any other tag, it leaves out the class 0x69 and connection point segments,
+// naming the tag alone. The controller rejects the wrong form with extended status 0x0814.
+func consumeConnectionPath(route *bytes.Buffer, tag string, ioClass bool) ([]byte, error) {
 	sym, err := marshalIOIPart(tag)
 	if err != nil {
 		return nil, fmt.Errorf("bad tag name: %w", err)
 	}
-	b := bytes.Buffer{}
+
+	segments := []any{}
 	if route != nil {
-		b.Write(route.Bytes())
+		segments = append(segments, route)
 	}
-	b.Write([]byte{0x34, 0x04, 0, 0, 0, 0, 0, 0, 0, 0})
-	b.Write([]byte{0x20, byte(CipObject_IOClass), 0x24, 0x01})
-	b.Write(sym)
-	b.Write([]byte{0x2C, 0x01})
-	return b.Bytes(), nil
+	segments = append(segments, CIPElectronicKey{}) // all zeros: matches any device
+	if ioClass {
+		segments = append(segments, CipObject_IOClass, CIPInstance(1), sym, CIPConnectionPoint(1))
+	} else {
+		segments = append(segments, sym)
+	}
+
+	path, err := Serialize(segments...)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't build path: %w", err)
+	}
+	return path.Bytes(), nil
 }
 
 func consumeProducerAddr(client *Client, opts ConsumeOptions) (*net.UDPAddr, error) {

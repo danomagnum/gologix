@@ -55,6 +55,65 @@ func (p CIPPort) Bytes() []byte {
 	return []byte{p.PortNo}
 }
 
+// CIPElectronicKey is an electronic key segment. A device rejects a connection whose key doesn't match it.
+// Fields left zero match anything, so the zero value matches any device.
+//
+// If you're going to serialize this class to bytes for transimssion be sure to use one of the gologix
+// serialization functions or call Bytes() to get the properly formatted data.
+type CIPElectronicKey struct {
+	VendorID    uint16
+	DeviceType  uint16
+	ProductCode uint16
+	MajorRev    byte // bit 7 set means a compatible device is accepted instead of an exact match
+	MinorRev    byte
+}
+
+const (
+	segmentTypeElectronicKey   segmentType = 0x34
+	electronicKeyFormatNormal  byte        = 0x04
+	electronicKeySegmentLength             = 10
+)
+
+func (k CIPElectronicKey) Bytes() []byte {
+	b := make([]byte, 0, electronicKeySegmentLength)
+	b = append(b, byte(segmentTypeElectronicKey), electronicKeyFormatNormal)
+	b = binary.LittleEndian.AppendUint16(b, k.VendorID)
+	b = binary.LittleEndian.AppendUint16(b, k.DeviceType)
+	b = binary.LittleEndian.AppendUint16(b, k.ProductCode)
+	return append(b, k.MajorRev, k.MinorRev)
+}
+
+func (k CIPElectronicKey) Len() int {
+	return electronicKeySegmentLength
+}
+
+// CIPConnectionPoint is a logical connection point segment: which of an object's connection
+// points a connection uses.
+//
+// If you're going to serialize this class to bytes for transimssion be sure to use one of the gologix
+// serialization functions or call Bytes() to get the properly formatted data.
+type CIPConnectionPoint uint16
+
+const (
+	cipConnectionPoint_8bit  segmentType = 0x2C
+	cipConnectionPoint_16bit segmentType = 0x2D
+)
+
+func (p CIPConnectionPoint) Bytes() []byte {
+	if p < 256 {
+		return []byte{byte(cipConnectionPoint_8bit), byte(p)}
+	}
+	b := []byte{byte(cipConnectionPoint_16bit), 0} // pad byte keeps the value word aligned
+	return binary.LittleEndian.AppendUint16(b, uint16(p))
+}
+
+func (p CIPConnectionPoint) Len() int {
+	if p < 256 {
+		return 2
+	}
+	return 4
+}
+
 // This function takes a CIP path in the format of 0,1,192.168.2.1,0,1 and converts it into the proper equivalent byte slice.
 //
 // The most common use is probably setting up the communication path on a new client.
