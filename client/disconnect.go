@@ -1,0 +1,138 @@
+package client
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"github.com/danomagnum/gologix/eip"
+)
+
+func (client *Client) startDisconnect() error {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+	switch client.connStatus {
+	case connectionStatusDisconnected:
+		return fmt.Errorf("client is already disconnected")
+	case connectionStatusConnecting:
+		return fmt.Errorf("client is still connecting, cannot disconnect")
+	case connectionStatusConnected:
+		// continue to disconnect
+		client.connStatus = connectionStatusDisconnecting
+		return nil
+	case connectionStatusDisconnecting:
+		return fmt.Errorf("client is already disconnecting")
+	default:
+		// Don't know what to do with this status - but continuing the disconnection is probably the best option
+		client.connStatus = connectionStatusDisconnecting
+		return nil
+	}
+}
+
+// Disconnect gracefully closes the CIP connection to the PLC and releases controller resources.
+//
+// Always call Disconnect() after a successful Connect() to ensure proper cleanup.
+// It's recommended to use defer for this:
+//
+//	client := gologix.NewClient("192.168.1.100")
+//	err := client.Connect()
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	defer client.Disconnect()  // Ensures cleanup even if errors occur
+//
+// If you don't call Disconnect(), the PLC connection may remain allocated until
+// it times out (typically about 2 minutes), which can prevent immediate reconnection
+// and may consume PLC connection resources.
+//
+// Disconnect can be called multiple times safely - subsequent calls after the first
+// successful disconnect will return an error but won't cause issues.
+//
+// The function attempts to send a proper disconnection message to the PLC, but will
+// force the local connection closed even if the PLC communication fails, ensuring
+// local resources are always cleaned up.
+//
+// Returns an error if already disconnected or if there are issues during the
+// disconnection sequence, but the connection will be closed regardless.
+func (client *Client) Disconnect() error {
+	err := client.startDisconnect()
+	if err != nil {
+		return err
+	}
+	client.Logger.Info("starting disconnection")
+
+	// No matter what happens, when we finish here, we'll consider the connection disconnected.
+	defer func() {
+		client.mutex.Lock()
+		client.connStatus = connectionStatusDisconnected
+		client.mutex.Unlock()
+	}()
+
+	client.stopKeepAlive()
+
+	path, err := eip.Serialize(
+		client.Controller.Path,
+		eip.CipObject_MessageRouter,
+		eip.CIPInstance(1),
+	)
+	if err != nil {
+		client.Logger.Error("Error serializing path", slog.Any("err", err))
+		return fmt.Errorf("error serializing path: %w", err)
+	}
+
+	// if the controller doesn't hear this, it drops the connection once it times out, so just log a failure.
+	err = client.SendForwardClose(context.Background(), client.ConnectionSerialNumber, 0x0E, path.Bytes())
+	if err != nil {
+		client.Logger.Error("forward close failed. Forcing connection closed", slog.Any("err", err))
+	}
+
+	err = client.conn.Close()
+	if err != nil {
+		client.Logger.Error("error closing connection", slog.Any("err", err))
+	}
+
+	client.Logger.Info("successfully disconnected from controller")
+	return nil
+}
+
+// sendForwardClose closes the connection a forward open with this serial number and connection path
+// opened. timeoutTicks is the unconnected request timeout, in ticks of the 0x0A priority/tick time.
+func (client *Client) SendForwardClose(ctx context.Context, serial uint16, timeoutTicks byte, connPath []byte) error {
+	items := make([]eip.CIPItem, 2)
+	items[0] = eip.CIPItem{Header: eip.CIPItemHeader{ID: eip.CIPItem_Null}}
+	items[1] = eip.CIPItem{Header: eip.CIPItemHeader{ID: eip.CIPItem_UnconnectedData}}
+
+	msg := eip.MsgCIPUnRegister{
+		Service:                eip.CIPService_ForwardClose,
+		CipPathSize:            0x02,
+		ClassType:              eip.CIPClass_8bit,
+		Class:                  byte(eip.CipObject_ConnectionManager),
+		InstanceType:           eip.CIPInstance_8bit,
+		Instance:               0x01,
+		Priority:               0x0A,
+		TimeoutTicks:           timeoutTicks,
+		ConnectionSerialNumber: serial,
+		VendorID:               client.VendorId,
+		OriginatorSerialNumber: client.SerialNumber,
+		PathSize:               byte(len(connPath) / 2),
+	}
+	err := items[1].Serialize(msg)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close: %w", err)
+	}
+	_, err = items[1].Write(connPath)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close path: %w", err)
+	}
+
+	itemData, err := eip.SerializeItems(items)
+	if err != nil {
+		return fmt.Errorf("error serializing forward close: %w", err)
+	}
+	header, data, err := client.send_recv_data(ctx, eip.CIPCommandSendRRData, itemData)
+	if err != nil {
+		return err
+	}
+	_, err = client.parseResponse(&header, data)
+	return err
+}
