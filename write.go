@@ -216,17 +216,7 @@ func (client *Client) write_udt(ctx context.Context, tag string, value any) erro
 		return fmt.Errorf("problem deserializing write response header, %w", err)
 	}
 	if hdr2.Status != CIPStatus_OK {
-		extended := uint16(0)
-		if hdr2.StatusExtended == 1 {
-			err = items[1].DeSerialize(&extended)
-			return fmt.Errorf("got status %d:%d:%d instead of 0 in write response.  Problem getting extended status %w",
-				hdr2.Status,
-				hdr2.StatusExtended,
-				extended,
-				err)
-
-		}
-		return fmt.Errorf("got status %d:%d:%d instead of 0 in write response", hdr2.Status, hdr2.StatusExtended, extended)
+		return newCIPStatusError("write of "+tag, hdr2.Status, readCIPExtStatus(&items[1], hdr2.StatusExtended))
 	}
 	return err
 }
@@ -305,17 +295,7 @@ func (client *Client) write_single(ctx context.Context, tag string, value any) e
 		return fmt.Errorf("problem deserializing write response header, %w", err)
 	}
 	if hdr2.Status != CIPStatus_OK {
-		extended := uint16(0)
-		if hdr2.StatusExtended == 1 {
-			err = items[1].DeSerialize(&extended)
-			return fmt.Errorf("got status %d:%d:%d instead of 0 in write response.  Problem getting extended status %w",
-				hdr2.Status,
-				hdr2.StatusExtended,
-				extended,
-				err)
-
-		}
-		return fmt.Errorf("got status %d:%d:%d instead of 0 in write response", hdr2.Status, hdr2.StatusExtended, extended)
+		return newCIPStatusError("write of "+tag, hdr2.Status, readCIPExtStatus(&items[1], hdr2.StatusExtended))
 	}
 	return err
 }
@@ -325,7 +305,7 @@ type msgWriteResultHeader struct {
 	Service        CIPService
 	Reserved       byte
 	Status         CIPStatus
-	StatusExtended byte
+	StatusExtended byte // number of extended status words that follow
 }
 
 type msgUnconnWriteResultHeader struct {

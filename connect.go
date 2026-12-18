@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -145,6 +146,13 @@ func (client *Client) Connect() error {
 		}
 		err = client.forwardOpen(item)
 		if err != nil {
+			// only fall back when the controller turned the large forward open down. Anything else
+			// (a dropped connection, say) would fail the standard one too.
+			var cipErr *CIPError
+			if !errors.As(err, &cipErr) {
+				client.Logger.Error("unable to open connection", slog.Any("err", err))
+				return err
+			}
 			client.Logger.Warn("Large forward open failed. Not all devices support this.  Falling back to standard forward open", slog.Any("err", err))
 			client.ConnectionSize = connSizeStandardDefault
 		}
@@ -273,19 +281,12 @@ func (client *Client) newForwardOpenLarge() (CIPItem, error) {
 	}
 
 	client.ConnectionSerialNumber = uint16(client.sequenceNumber.Add(1))
-	const (
-		redundantOwner     uint32 = 0 // 0 = no-redundant, 1 = redundant
-		connectionType     uint32 = 2 // 0 = null, 1 = multicast, 2 = point to point, 3 = reserved
-		priority           uint32 = 0 // 0 = low, 1 = high, 2 = scheduled, 3 = urgent
-		connectionSizeType uint32 = 1 // 1 = variable, 0 = fixed
-	)
-	connectionParameters := uint32(
-		redundantOwner<<31 |
-			connectionType<<29 |
-			priority<<26 |
-			connectionSizeType<<25 |
-			uint32(client.ConnectionSize),
-	)
+	connectionParameters := connParams{
+		Type:     connTypePointToPoint,
+		Priority: connPriorityLow,
+		Variable: true,
+		Size:     int(client.ConnectionSize),
+	}.large()
 
 	var msg cipForwardOpen[uint32]
 	msg.Service = CIPService_LargeForwardOpen
@@ -352,19 +353,12 @@ func (client *Client) newForwardOpenStandard() (CIPItem, error) {
 	}
 
 	client.ConnectionSerialNumber = uint16(client.sequenceNumber.Add(1))
-	const (
-		redundantOwner     uint16 = 0 // 0 = no-redundant, 1 = redundant
-		connectionType     uint16 = 2 // 0 = null, 1 = multicast, 2 = point to point, 3 = reserved
-		priority           uint16 = 0 // 0 = low, 1 = high, 2 = scheduled, 3 = urgent
-		connectionSizeType uint16 = 1 // 1 = variable, 0 = fixed
-	)
-	connectionParameters := uint16(
-		redundantOwner<<15 |
-			connectionType<<13 |
-			priority<<10 |
-			connectionSizeType<<9 |
-			client.ConnectionSize,
-	)
+	connectionParameters := connParams{
+		Type:     connTypePointToPoint,
+		Priority: connPriorityLow,
+		Variable: true,
+		Size:     int(client.ConnectionSize),
+	}.standard()
 
 	var msg cipForwardOpen[uint16]
 	msg.Service = CIPService_ForwardOpen
@@ -401,33 +395,87 @@ func (client *Client) newForwardOpenStandard() (CIPItem, error) {
 	return item, nil
 }
 
-func (client *Client) forwardOpen(forwardOpenMsg CIPItem) error {
-	reqItems := make([]CIPItem, 2)
-	reqItems[0] = CIPItem{Header: cipItemHeader{ID: cipItem_Null}}
-	reqItems[1] = forwardOpenMsg
+// connection types, priorities, and sizes for the network connection parameters of a forward open.
+type connParams struct {
+	Redundant bool         // redundant owner
+	Type      connType     // null, multicast, or point to point
+	Priority  connPriority // low, high, scheduled, or urgent
+	Variable  bool         // variable size connection; false is fixed size
+	Size      int          // connection size in bytes
+}
+
+type connType uint8
+
+const (
+	connTypeNull         connType = 0
+	connTypeMulticast    connType = 1
+	connTypePointToPoint connType = 2
+)
+
+type connPriority uint8
+
+const (
+	connPriorityLow       connPriority = 0
+	connPriorityHigh      connPriority = 1
+	connPriorityScheduled connPriority = 2
+	connPriorityUrgent    connPriority = 3
+)
+
+// standard packs the parameters into the 16 bit word of a standard forward open.
+func (p connParams) standard() uint16 {
+	v := uint16(p.Type)<<13 | uint16(p.Priority)<<10 | uint16(p.Size)&0x1FF
+	if p.Redundant {
+		v |= 1 << 15
+	}
+	if p.Variable {
+		v |= 1 << 9
+	}
+	return v
+}
+
+// large packs the parameters into the 32 bit word of a large forward open.
+func (p connParams) large() uint32 {
+	v := uint32(p.Type)<<29 | uint32(p.Priority)<<26 | uint32(p.Size)&0xFFFF
+	if p.Redundant {
+		v |= 1 << 31
+	}
+	if p.Variable {
+		v |= 1 << 25
+	}
+	return v
+}
+
+// sendForwardOpen sends a forward open (standard or large), followed by any extra items such as a
+// sockaddr info item, and returns the target's reply.
+func (client *Client) sendForwardOpen(ctx context.Context, fwd CIPItem, extra ...CIPItem) (msgCipForwardOpenReply, error) {
+	var reply msgCipForwardOpenReply
+	reqItems := append([]CIPItem{{Header: cipItemHeader{ID: cipItem_Null}}, fwd}, extra...)
 	itemData, err := serializeItems(reqItems)
 	if err != nil {
-		client.Logger.Error("error serializing items", slog.Any("err", err))
-		return err
+		return reply, fmt.Errorf("error serializing forward open: %w", err)
 	}
 
-	header, data, err := client.send_recv_data(context.Background(), cipCommandSendRRData, itemData)
+	header, data, err := client.send_recv_data(ctx, cipCommandSendRRData, itemData)
 	if err != nil {
-		client.Logger.Error("error sending data", slog.Any("err", err))
-		return err
+		return reply, err
 	}
 
 	items, err := client.parseResponse(&header, data)
 	if err != nil {
-		client.Logger.Error("error parsing response", slog.Any("err", err))
-		return err
+		return reply, err
 	}
 
-	respContent := msgCipForwardOpenReply{}
-	err = items[1].DeSerialize(&respContent)
+	err = items[1].DeSerialize(&reply)
 	if err != nil {
-		client.Logger.Error("error deserializing forward open response", slog.Any("err", err))
-		return fmt.Errorf("error deserializing forward open response content. %w", err)
+		return reply, fmt.Errorf("error deserializing forward open reply: %w", err)
+	}
+	return reply, nil
+}
+
+func (client *Client) forwardOpen(forwardOpenMsg CIPItem) error {
+	respContent, err := client.sendForwardOpen(context.Background(), forwardOpenMsg)
+	if err != nil {
+		return err
 	}
 
 	client.OTNetworkConnectionID = respContent.OtNetworkConnectionId
@@ -505,27 +553,11 @@ func (client *Client) parseResponse(header *eipHeader, data *bytes.Buffer) ([]CI
 		return nil, fmt.Errorf("error deserializing forward open response header. %w", err)
 	}
 
-	extended_status := make([]byte, respHeader.StatusLen*2)
-	if respHeader.StatusLen != 0 {
-		err = items[1].DeSerialize(&extended_status)
-		if err != nil {
-			return nil, fmt.Errorf("error deserializing forward open response header extended status. %w", err)
-		}
-	}
+	// a bad status is returned rather than logged here: the caller knows whether it matters. A
+	// rejected large forward open, for one, is expected from older controllers.
+	ext := readCIPExtStatus(&items[1], respHeader.StatusLen)
 	if respHeader.Status != CIPStatus_OK {
-		errMsg := "bad status on response"
-		client.Logger.Error(errMsg,
-			slog.Any("status", respHeader.Status),
-			slog.String("statusDesc", respHeader.Status.String()),
-		)
-		cipErr := &CIPError{Code: byte(respHeader.Status)}
-		if len(extended_status) >= 2 {
-			ext := binary.LittleEndian.Uint16(extended_status)
-			cipErr.Extended = ext
-			client.Logger.Error(errMsg, slog.Any("extendedStatus", fmt.Sprintf("0x%04X", ext)))
-			return nil, &cipStatusError{msg: fmt.Sprintf("%s status: %v extended status: 0x%04X", errMsg, respHeader.Status, ext), cip: cipErr}
-		}
-		return nil, &cipStatusError{msg: fmt.Sprintf("%s status: %v", errMsg, respHeader.Status), cip: cipErr}
+		return nil, newCIPStatusError("bad status on response", respHeader.Status, ext)
 	}
 	return items, nil
 }
