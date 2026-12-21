@@ -232,6 +232,72 @@ func TestSampleCuteLogix(t *testing.T) {
 	if b == nil || len(b.Rungs) != 11 || b.Rungs[10].Text != "JSR(B002_Timers,0);" {
 		t.Errorf("B001_Main = %+v", b)
 	}
+	// comments of a program's routines share the program's comment key; each
+	// rung comment must stay on its own routine
+	for _, r := range p.Program("Instructions").Routines {
+		for _, rung := range r.Rungs {
+			if rung.Comment != "" && r.Name != "R020_Program_Control" {
+				t.Errorf("%s rung %d has comment %q", r.Name, rung.Number, rung.Comment)
+			}
+		}
+	}
+}
+
+// Every description and comment decoded from the ACD must match Studio
+// 5000's own L5X export of the same project.
+func TestSampleCommentsMatchL5X(t *testing.T) {
+	p := loadSample(t, "ACDTestsWithAOI.ACD")
+	l, err := project.LoadL5X(filepath.Join(os.Getenv("ACD_TESTDATA"), "ACDTestsWithAOI.L5X"))
+	if err != nil {
+		t.Skip(err)
+	}
+	comments := func(p *project.Project) map[string]string {
+		out := map[string]string{}
+		for _, tg := range p.AllTags() {
+			if tg.Description != "" {
+				out["tag "+tg.FullName()] = tg.Description
+			}
+			for k, v := range tg.MemberComments {
+				out["member "+tg.FullName()+k] = v
+			}
+		}
+		for _, rr := range p.Routines() {
+			owner := ""
+			if rr.Program != nil {
+				owner = rr.Program.Name
+			} else {
+				owner = "AOI " + rr.AOI.Name
+			}
+			if d := rr.Routine.Description; d != "" {
+				out["routine "+owner+"/"+rr.Routine.Name] = d
+			}
+			for _, rung := range rr.Routine.Rungs {
+				if rung.Comment != "" {
+					out[fmt.Sprintf("rung %s/%s/%d", owner, rr.Routine.Name, rung.Number)] = rung.Comment
+				}
+			}
+		}
+		for _, pr := range p.Programs {
+			if pr.Description != "" {
+				out["program "+pr.Name] = pr.Description
+			}
+		}
+		return out
+	}
+	got, want := comments(p), comments(l)
+	if len(want) < 10 {
+		t.Fatalf("only %d comments in the L5X", len(want))
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s: ACD %q, L5X %q", k, got[k], w)
+		}
+	}
+	for k, g := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("%s: ACD %q, not in L5X", k, g)
+		}
+	}
 }
 
 func TestSampleAll(t *testing.T) {
@@ -348,6 +414,26 @@ func TestSampleL27FBD(t *testing.T) {
 		if wires[k] != n {
 			t.Errorf("%s: %d wires, want %d", k, wires[k], n)
 		}
+	}
+	// comments: each program tag keeps its own description (they share the
+	// program's comment key), and FBD text boxes decode
+	if d := p.FindTag("Program:Shed.RH2", ""); d == nil || d.Description != "Outside RH" {
+		t.Errorf("RH2 = %+v", d)
+	}
+	if d := p.FindTag("Program:Smoker.Smoker_Module", ""); d == nil || d.Description != "" {
+		t.Errorf("Smoker_Module = %+v", d)
+	}
+	if d := p.FindTag("Program:Smoker.alarm_word", ""); d == nil || d.MemberComments[".0"] != "Fail To Ignite" && d.MemberComments["0"] != "Fail To Ignite" {
+		t.Errorf("alarm_word = %+v", d)
+	}
+	boxes := 0
+	for _, rr := range p.Routines() {
+		for _, s := range rr.Routine.Sheets {
+			boxes += len(s.TextBoxes)
+		}
+	}
+	if boxes != 7 {
+		t.Errorf("%d text boxes, want 7", boxes)
 	}
 	sort.Strings(special)
 	if got := strings.Join(special, "\n"); got != strings.Join([]string{

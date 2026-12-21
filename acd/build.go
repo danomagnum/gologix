@@ -50,15 +50,32 @@ func (b *builder) warnf(format string, args ...any) { b.db.warnf(format, args...
 func (b *builder) rxOf(c *compsRecord) (*rx, error) { return parseRx(c.Record) }
 
 // description returns an object's own description.
+// comments returns the comments that belong to an object itself: those
+// under its comment key whose SubRef is the object's own. Legacy records
+// aren't filtered (no sample shows their layout).
+func (b *builder) comments(r *rx) []comment {
+	all := b.db.comments[r.commentKey()]
+	if r.Legacy {
+		return all
+	}
+	var out []comment
+	for _, c := range all {
+		if c.SubRef == r.SubRef {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func (b *builder) description(r *rx) string {
 	best := ""
-	for _, c := range b.db.comments[r.commentKey()] {
+	for _, c := range b.comments(r) {
 		if c.revision || c.RungContent != 0 {
 			continue
 		}
 		switch c.RecordType {
 		case 0x01, 0x02:
-			if c.MemberRef == 0 && best == "" {
+			if c.MemberRef == r.SubRef && best == "" {
 				best = c.Text
 			}
 		case 0x03, 0x04, 0x0D, 0x0E, 0x17, 0x19:
@@ -350,7 +367,7 @@ func (b *builder) tag(c *compsRecord) (*project.Tag, error) {
 
 	// Comments: the tag's own description has an empty reference; others
 	// describe members and bits.
-	for _, cm := range b.db.comments[r.commentKey()] {
+	for _, cm := range b.comments(r) {
 		if cm.Text == "" {
 			continue
 		}
@@ -512,7 +529,7 @@ func (b *builder) routine(c *compsRecord) *project.Routine {
 	rt.Description = b.description(r)
 
 	comments := map[int]string{}
-	for _, cm := range b.db.comments[r.commentKey()] {
+	for _, cm := range b.comments(r) {
 		if cm.RecordType == 1 && cm.RungContent != 0 && cm.ObjectID >= 1 && cm.Text != "" {
 			if _, dup := comments[int(cm.ObjectID-1)]; !dup {
 				comments[int(cm.ObjectID-1)] = cm.Text
@@ -671,7 +688,7 @@ func (b *builder) aoi(c *compsRecord) *project.AOI {
 			a.Revision = fmt.Sprintf("%d.%d", u16(e, 0x1A), u16(e, 0x1C))
 		}
 		a.Description = b.description(r)
-		for _, cm := range b.db.comments[r.commentKey()] {
+		for _, cm := range b.comments(r) {
 			if cm.revision {
 				a.RevisionNote = cm.Text
 				break

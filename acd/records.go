@@ -151,7 +151,11 @@ type comment struct {
 	// MemberRef picks out a member or parameter description; zero for the
 	// object's own description.
 	MemberRef uint32
-	revision  bool
+	// SubRef (bytes 14..18: u16 class, u16 instance) names the object
+	// under the parent key that the comment belongs to: a program's tag or
+	// routine, or a data type's member. Zero for the keyed object itself.
+	SubRef   uint32
+	revision bool
 }
 
 // parseComment decodes a Comments.Dat record.
@@ -167,6 +171,7 @@ func parseComment(r datRecord) (comment, bool) {
 		Seq:        u16(raw, 4),
 		RecordType: u16(raw, 6),
 		Parent:     u32(raw, 10),
+		SubRef:     u32(raw, 14),
 	}
 	bodyLen := int(u32(raw, 0)) - 0x0A
 	if bodyLen < 0 || 14+bodyLen > len(raw) {
@@ -183,15 +188,20 @@ func parseComment(r datRecord) (comment, bool) {
 		c.RungContent = u32(body, 4)
 		c.ObjectID = u32(body, 13)
 		c.Text = cString(body[30:])
-	case 0x06:
-		// FBD/SFC text box: "MD_<element id>" then the text
-		if len(body) < 40 {
+	case 0x06, 0x08:
+		// FBD/SFC text box: UTF-16 "MD_<element id>", then 12 bytes, then
+		// the text (as in the tag comment records below)
+		if len(body) < 18 {
 			return c, false
 		}
-		if n, ok := utf16ZLen(body[16:]); ok {
-			c.TagRef = decodeUTF16(body[16 : 16+n])
+		n, ok := utf16ZLen(body[16:])
+		if !ok {
+			return c, false
 		}
-		c.Text = strings.TrimRight(cString(body[40:]), "\r\n")
+		c.TagRef = decodeUTF16(body[16 : 16+n])
+		if pos := 16 + n + 2 + 0x0C; pos <= len(body) {
+			c.Text = strings.TrimRight(cString(body[pos:]), "\r\n")
+		}
 	case 0x03, 0x04, 0x0D, 0x0E:
 		if len(body) < 18 {
 			return c, false
@@ -267,12 +277,17 @@ func parseNameless(r datRecord) (namelessRecord, bool) {
 
 // rx is a decoded Rx record: the attribute list format comps payloads use.
 type rx struct {
-	Legacy         bool
-	ParentID       uint32 // for legacy records, the data instance id
-	UniqueID       uint32
-	FormatVersion  uint16
-	CIPType        uint16
-	CommentID      uint16
+	Legacy        bool
+	ParentID      uint32 // for legacy records, the data instance id
+	UniqueID      uint32
+	FormatVersion uint16
+	CIPType       uint16
+	CommentID     uint16
+	// SubRef is the object's own class and instance (u16 each) when it
+	// lives inside another object, as a program's tags and routines do:
+	// CommentID and CIPType then name the program, and comments for the
+	// object sit under the program's key with this SubRef.
+	SubRef         uint32
 	Main           []byte // 60 byte main record
 	Attrs          map[uint32][]byte
 	attrOrder      []uint32
@@ -330,6 +345,7 @@ func parseRxModern(raw []byte) (*rx, error) {
 		FormatVersion: u16(raw, 8),
 		CIPType:       u16(raw, 10),
 		CommentID:     u16(raw, 12),
+		SubRef:        u32(raw, 14),
 		Main:          raw[14:74],
 		Attrs:         map[uint32][]byte{},
 	}

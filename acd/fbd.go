@@ -95,8 +95,8 @@ func (b *builder) fbd(c *compsRecord, r *rx) []project.FBDSheet {
 
 	// drawing
 	textBoxes := map[string]string{}
-	for _, cm := range db.comments[r.commentKey()] {
-		if cm.RecordType == 0x06 && cm.TagRef != "" {
+	for _, cm := range b.comments(r) {
+		if (cm.RecordType == 0x06 || cm.RecordType == 0x08) && cm.TagRef != "" {
 			textBoxes[cm.TagRef] = cm.Text
 		}
 	}
