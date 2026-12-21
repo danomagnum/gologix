@@ -60,13 +60,27 @@ func newMCPServer(name, version, instructions string, log *slog.Logger) *mcpServ
 	return &mcpServer{name: name, version: version, instructions: instructions, byName: map[string]*Tool{}, log: log}
 }
 
+// add registers a tool that only reads, from files or from the controller.
 func (s *mcpServer) add(t *Tool) {
 	if t.Annotations == nil {
 		t.Annotations = map[string]any{}
 	}
-	// Every tool here only reads, from files or from the controller.
 	t.Annotations["readOnlyHint"] = true
 	t.Annotations["destructiveHint"] = false
+	s.tools = append(s.tools, t)
+	s.byName[t.Name] = t
+}
+
+// addWrite registers a tool that writes to the controller, so clients ask
+// before running it.
+func (s *mcpServer) addWrite(t *Tool) {
+	if t.Annotations == nil {
+		t.Annotations = map[string]any{}
+	}
+	t.Annotations["readOnlyHint"] = false
+	t.Annotations["destructiveHint"] = true
+	t.Annotations["idempotentHint"] = false
+	t.Annotations["openWorldHint"] = true
 	s.tools = append(s.tools, t)
 	s.byName[t.Name] = t
 }

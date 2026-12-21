@@ -1,0 +1,41 @@
+{
+  "buttons": [
+    {
+      "name": "reset_faults",
+      "tag": "Program:Line.hmi_Fault_Reset",
+      "description": "Clears latched line faults. Only after the cause has been fixed; the logic clears the bit itself.",
+      "action": "pulse",
+      "pulse_ms": 500
+    },
+    {
+      "name": "comms_fail_ack",
+      "tag": "Program:Line.hmi_Comms_Fail_Ack",
+      "description": "Acknowledges a communications failure so the comms interlock can latch on again.",
+      "action": "set",
+      "value": true
+    }
+  ],
+  "knobs": [
+    {
+      "name": "oven_setpoint",
+      "tag": "Program:Line.Oven_Temp_SP",
+      "description": "Oven temperature setpoint.",
+      "min": 150,
+      "max": 275,
+      "max_step": 25,
+      "units": "F"
+    }
+  ],
+  "selectors": [
+    {
+      "name": "line_mode",
+      "tag": "Program:Line.hmi_Mode",
+      "description": "Line operating mode.",
+      "values": [
+        { "value": 0, "label": "Off" },
+        { "value": 1, "label": "Manual" },
+        { "value": 2, "label": "Auto" }
+      ]
+    }
+  ]
+}

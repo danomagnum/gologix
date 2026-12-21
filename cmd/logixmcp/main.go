@@ -1,4 +1,4 @@
-// Command logixmcp is a read-only Model Context Protocol server for
+// Command logixmcp is a Model Context Protocol server for
 // troubleshooting Allen-Bradley Logix controllers with an AI agent.
 //
 // It gives the agent two views of a machine:
@@ -16,11 +16,14 @@
 // conditions) or "why does the part keep overshooting?" (sample setpoint,
 // position and command, then read the logic that drives them).
 //
-// Nothing it does changes the controller or the files: it only reads.
+// By default nothing it does changes the controller or the files: it only
+// reads. With -hmi it can also operate a fixed list of HMI controls
+// (buttons, knobs and selectors) from a JSON file, each limited to its own
+// tag and values; see hmi.go.
 //
 // Usage:
 //
-//	logixmcp [-project file.ACD|file.L5X] [-plc 192.168.1.10] [-path 1,0]
+//	logixmcp [-project file.ACD|file.L5X] [-plc 192.168.1.10] [-path 1,0] [-hmi controls.json] [-hmi-log writes.jsonl]
 //
 // Register it with an MCP client as a stdio server, for example in Claude
 // Code:
@@ -55,12 +58,18 @@ For dynamic problems (overshoot, oscillation, chattering), find the setpoint, fe
 
 Values are snapshots over the network; the controller scans many times between reads. Program tags are addressed as Program:<program>.<tag>.`
 
+const hmiInstructions = `
+
+HMI controls are configured: list_controls shows them. press_button, set_knob and set_selector write to the running machine. Use them only when the user asks for that change or agrees to it after you say what you will write and why; never write to test a theory. Before writing, read the logic that uses the tag (find_tag_references) so you know what the write will do, and afterwards check the result (read_tags, trace_tag). Give every write a reason; it is logged.`
+
 func main() {
 	projectPath := flag.String("project", os.Getenv("LOGIX_PROJECT"), "project file to load (.ACD or .L5X); env LOGIX_PROJECT")
 	plcAddr := flag.String("plc", os.Getenv("LOGIX_PLC"), "controller IP address or host; env LOGIX_PLC")
 	plcPath := flag.String("path", envOr("LOGIX_PATH", "1,0"), "CIP route to the controller, e.g. 1,0 for slot 0; env LOGIX_PATH")
 	timeout := flag.Duration("timeout", 10*time.Second, "socket timeout for controller requests")
 	verbose := flag.Bool("v", false, "log debug messages to stderr")
+	hmiPath := flag.String("hmi", os.Getenv("LOGIX_HMI"), "JSON file of HMI controls (buttons, knobs, selectors) the agent may operate; without it nothing is ever written; env LOGIX_HMI")
+	hmiLog := flag.String("hmi-log", os.Getenv("LOGIX_HMI_LOG"), "append a JSON line for every HMI write to this file; env LOGIX_HMI_LOG")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -81,9 +90,39 @@ func main() {
 		log.Info("loaded project", "path", *projectPath, "programs", len(p.Programs), "tags", len(p.AllTags()), "warnings", len(p.Warnings))
 	}
 
-	s := newMCPServer("logixmcp", "0.1.0", instructions, log)
+	var h *hmi
+	if *hmiPath != "" {
+		cf, err := loadControls(*hmiPath, a.proj)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "logixmcp: %v\n", err)
+			os.Exit(1)
+		}
+		h = &hmi{cf: cf, plc: a.plc, log: log}
+		if *hmiLog != "" {
+			f, err := os.OpenFile(*hmiLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "logixmcp: %v\n", err)
+				os.Exit(1)
+			}
+			defer f.Close()
+			h.logFile = f
+		}
+		if a.proj == nil {
+			log.Warn("HMI control tags not checked against a project (no -project); types are checked when written")
+		}
+		log.Info("HMI controls loaded", "path", *hmiPath, "buttons", len(cf.Buttons), "knobs", len(cf.Knobs), "selectors", len(cf.Selectors))
+	}
+
+	inst := instructions
+	if h != nil {
+		inst += hmiInstructions
+	}
+	s := newMCPServer("logixmcp", "0.1.0", inst, log)
 	a.registerProjectTools(s)
 	a.registerLiveTools(s)
+	if h != nil {
+		a.registerHMITools(s, h)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

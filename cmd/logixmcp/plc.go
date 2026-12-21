@@ -17,11 +17,11 @@ import (
 	"github.com/danomagnum/gologix/project"
 )
 
-// plc is a lazily opened, read-only connection to a controller.
+// plc is a lazily opened connection to a controller.
 //
-// Only read services are ever sent: Read Tag, Get Attribute, List Identity
-// and the tag/template browsing services. Nothing in this program calls a
-// write.
+// Only read services are sent (Read Tag, Get Attribute, List Identity and
+// the tag/template browsing services), except by write, which only the HMI
+// controls of an -hmi file call (see hmi.go).
 type plc struct {
 	address string
 	path    string
@@ -92,6 +92,19 @@ func (p *plc) with(fn func(c *client.Client) error) error {
 		}
 	}
 	return err
+}
+
+// readTyped reads one tag and returns its value with its Go type intact
+// (bool, int32, float32, ...), for converting a value to write.
+func (p *plc) readTyped(ctx context.Context, tag string) (any, error) {
+	var v any
+	err := p.with(func(c *client.Client) error { return c.ReadWithContext(ctx, tag, &v) })
+	return v, err
+}
+
+// write writes one tag. Only HMI controls call it.
+func (p *plc) write(ctx context.Context, tag string, value any) error {
+	return p.with(func(c *client.Client) error { return c.WriteWithContext(ctx, tag, value) })
 }
 
 // readResult is one tag's value or the reason it couldn't be read.

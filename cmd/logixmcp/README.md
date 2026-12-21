@@ -1,6 +1,6 @@
 # logixmcp
 
-A read-only [Model Context Protocol](https://modelcontextprotocol.io) server for troubleshooting Allen-Bradley ControlLogix / CompactLogix controllers with an AI agent.
+A [Model Context Protocol](https://modelcontextprotocol.io) server for troubleshooting Allen-Bradley ControlLogix / CompactLogix controllers with an AI agent.
 
 It gives the agent two views of a machine and the means to connect them:
 
@@ -9,9 +9,11 @@ It gives the agent two views of a machine and the means to connect them:
 
 So the agent can take a question like *"why isn't the machine running?"* and trace the run output back through its blocking conditions to a root cause, or take *"why does the part keep overshooting?"* and sample setpoint, position and command together, then read the logic that drives them.
 
-## Read only
+## Read only, unless you add HMI controls
 
-The server never writes. It sends only read services to the controller (Read Tag, Get Attribute, List Identity and the tag browsing services) and never modifies the project file. Every tool is marked `readOnlyHint` for MCP clients.
+By default the server never writes. It sends only read services to the controller (Read Tag, Get Attribute, List Identity and the tag browsing services) and never modifies the project file. Every tool is marked `readOnlyHint` for MCP clients.
+
+The one exception is opt in: give it a file of [HMI controls](#hmi-controls) with `-hmi`, and it can operate exactly those buttons, knobs and selectors, and nothing else.
 
 ## Install and run
 
@@ -20,7 +22,7 @@ go install github.com/danomagnum/gologix/cmd/logixmcp@latest
 ```
 
 ```text
-logixmcp [-project Line3.ACD] [-plc 192.168.1.10] [-path 1,0] [-timeout 10s] [-v]
+logixmcp [-project Line3.ACD] [-plc 192.168.1.10] [-path 1,0] [-timeout 10s] [-v] [-hmi controls.json] [-hmi-log writes.jsonl]
 ```
 
 | Flag | Env | Meaning |
@@ -28,6 +30,8 @@ logixmcp [-project Line3.ACD] [-plc 192.168.1.10] [-path 1,0] [-timeout 10s] [-v
 | `-project` | `LOGIX_PROJECT` | `.ACD` or `.L5X` file to load at start (the agent can also call `load_project`) |
 | `-plc` | `LOGIX_PLC` | controller address (`host` or `host:port`); live tools are unavailable without it |
 | `-path` | `LOGIX_PATH` | CIP route to the controller, default `1,0` (backplane, slot 0) |
+| `-hmi` | `LOGIX_HMI` | JSON file of [HMI controls](#hmi-controls) the agent may operate; without it nothing is written |
+| `-hmi-log` | `LOGIX_HMI_LOG` | append a JSON line for every HMI write to this file (writes are always logged to stderr) |
 
 Register it with an MCP client as a stdio server. For Claude Code:
 
@@ -76,6 +80,15 @@ Controller (live, need `-plc`):
 | `sample_tags` | Polls tags for up to 2 minutes; min/max (and when), mean, changes, thinned series |
 | `list_plc_tags` | The controller's own tag list, for when there is no project file |
 
+HMI controls (only with `-hmi`; see [HMI controls](#hmi-controls)):
+
+| Tool | What it does |
+|---|---|
+| `list_controls` | The configured buttons, knobs and selectors, their allowed values and current values (read-only) |
+| `press_button` | Writes a button's value, or pulses it |
+| `set_knob` | Writes a number within the knob's range and step |
+| `set_selector` | Writes one of the selector's positions, by label or number |
+
 ### Evaluating a rung
 
 `evaluate_rung` and `trace_tag` return the rung annotated with live state, for example:
@@ -97,6 +110,41 @@ sheet 2: Start_OK -> BAND_01.In1 (via connector c1)
 ```
 
 Wires through connectors are followed to their real source, and feedback wires (which carry the previous execution's value) are marked. In an ACD the wires come from the routine's compiled form, so every pin is named exactly; the sheet drawing supplies sheets, element positions and text boxes. `evaluate_fbd` reads each wire's ends: when they differ, the block usually hasn't run since (`EnableIn` false or the routine isn't scanned).
+
+## HMI controls
+
+An HMI control file lists the only writes the server may make. The agent picks a control by name; it never supplies a tag address, so the file is the complete list of what can be written and to what values. See [controls.example.json](controls.example.json).
+
+```json
+{
+  "buttons": [
+    {"name": "reset_faults", "tag": "Program:Line.hmi_Fault_Reset", "description": "Clears latched faults.", "action": "pulse", "pulse_ms": 500},
+    {"name": "comms_fail_ack", "tag": "Program:Line.hmi_Comms_Fail_Ack", "action": "set", "value": true}
+  ],
+  "knobs": [
+    {"name": "oven_setpoint", "tag": "Program:Line.Oven_Temp_SP", "min": 150, "max": 275, "max_step": 25, "units": "F"}
+  ],
+  "selectors": [
+    {"name": "line_mode", "tag": "Program:Line.hmi_Mode", "values": [{"value": 0, "label": "Off"}, {"value": 1, "label": "Manual"}, {"value": 2, "label": "Auto"}]}
+  ]
+}
+```
+
+| Kind | Writes | Fields |
+|---|---|---|
+| button | a BOOL | `action`: `set` writes `value` (default `true`); `pulse` writes `true`, waits `pulse_ms` (default 500, at most 10000), then writes `false`, like a momentary pushbutton |
+| knob | a number | `min`, `max` (required); `max_step`, the furthest one write may move from the current value; `units` |
+| selector | an integer | `values`: at least two `{"value": n, "label": "..."}` positions; the agent may give the label or the number |
+
+Every control has a `name` (lower case letters, digits and `_`), a `tag`, and an optional `description`. Write the description for the agent: what the control does, and when it should or shouldn't be used. The agent decides from it.
+
+**Checks.** At start the file is checked, and the server refuses to start if anything is wrong. Names must be unique; ranges must make sense; tags must not be module I/O (`Local:1:O.Data`, `Drive:O.Speed`) or an alias for it, nor (with a project) a consumed tag, whose producer would overwrite the write. Point controls at the tags the logic reads, so every write still passes through the program's interlocks. With `-project`, each tag must also exist, not be a constant or have read-only external access, and have the right type (BOOL, a number, an integer).
+
+**Each write** is refused unless it is in range and given a `reason`. The server reads the tag first, and converts the value to the tag's live type, so a DINT is written as a DINT. It then writes, reads the tag back, and reports before → after. If the read-back doesn't match, for example because the logic overwrote the value, it says so. Writes run one at a time. If the request is cancelled during a pulse, the closing `false` is still written. Every write is logged with its time, control, tag, reason, before, written and after values.
+
+The write tools (`press_button`, `set_knob`, `set_selector`) are marked as destructive (`readOnlyHint: false`, `destructiveHint: true`), so clients ask before running them. `list_controls` shows each control with its current value and is read-only.
+
+Forces aren't checked: the controller can't report which tags are forced, and a project file's force table may be stale. Logix forces apply to I/O and produced/consumed data (and aliases of them), which controls aren't allowed to point at, so an ordinary internal tag can't be forced.
 
 ## Limits
 

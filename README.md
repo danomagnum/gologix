@@ -101,7 +101,7 @@ The ACD decoding is a Go port of [acd-tools](https://github.com/hutcheb/acd) (Ap
 
 ### MCP Server for AI Troubleshooting
 
-`cmd/logixmcp` is a read-only [Model Context Protocol](https://modelcontextprotocol.io) server that lets an AI agent troubleshoot a machine using both the program (from an ACD or L5X file) and live controller data. See [cmd/logixmcp/README.md](cmd/logixmcp/README.md).
+`cmd/logixmcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that lets an AI agent troubleshoot a machine using both the program (from an ACD or L5X file) and live controller data. It is read-only unless you give it a file of HMI controls (buttons, knobs and selectors), each limited to one tag and its allowed values. See [cmd/logixmcp/README.md](cmd/logixmcp/README.md).
 
 
 ## License
