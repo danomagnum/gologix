@@ -88,6 +88,21 @@ There is a `canned` package that can be used for common features such as reading
 
 The `l5x` package provides support for working with RSLogix5000 L5X export files. This allows you to parse project files exported from Studio 5000 to extract tag information, UDT definitions, and program structure without needing a live connection to the PLC.
 
+### ACD Project Files
+
+The `acd` package reads Studio 5000 project files (`.ACD`) directly: controller info, tags (with descriptions and aliases), data types, programs, ladder rungs (with rung comments), structured text, function block diagrams (blocks and wires), tasks, add-on instructions and I/O modules. It returns a `project.Project`, the same format-neutral model that `project.LoadL5X` builds from an L5X export, so code that inspects a program works with either file. The `project` package also parses rungs, cross references where tags are read and written, and evaluates a rung's power flow from live values.
+
+```go
+p, err := acd.Load("Line3.ACD")
+refs := p.FindReferences("Conveyor.Run") // every rung and ST line using it
+```
+
+The ACD decoding is a Go port of [acd-tools](https://github.com/hutcheb/acd) (Apache License 2.0; see `acd/LICENSE-acd-tools`).
+
+### MCP Server for AI Troubleshooting
+
+`cmd/logixmcp` is a read-only [Model Context Protocol](https://modelcontextprotocol.io) server that lets an AI agent troubleshoot a machine using both the program (from an ACD or L5X file) and live controller data. See [cmd/logixmcp/README.md](cmd/logixmcp/README.md).
+
 
 ## License
 
@@ -97,3 +112,4 @@ This project is licensed under the MIT license.
 
 - pylogix
 - go-ethernet-ip
+- acd-tools (ACD file format)

@@ -1,0 +1,8 @@
+The ACD file decoding in this package is a Go port of the reading side of
+acd-tools (https://github.com/hutcheb/acd), Copyright its contributors,
+licensed under the Apache License, Version 2.0. A copy of that license is in
+LICENSE-acd-tools. The catalog number table in catalog.go is taken from the
+same project. Changes from the original: rewritten in Go, SQLite staging
+replaced by in-memory maps, and the decoded objects mapped onto the
+gologix project model; the last Rx attribute of modern Comps records is now
+kept whole, which recovers program main and fault routine names.

@@ -1,3 +1,9 @@
 *.exe
 .vscode/*
 tests/test_config.json
+# project files used for local testing; not redistributable
+/acd/*.ACD
+/acd/*.acd
+
+# go build ./cmd/logixmcp output
+/logixmcp
