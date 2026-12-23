@@ -139,6 +139,12 @@ func (srv *Server) serveTCP() error {
 		// create a new handler and kick off its serve method to handle the connection
 		h := serverTCPHandler{conn: conn, server: srv}
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					srv.Logger.Error("recovered from panic handling a connection", "address", h.conn.RemoteAddr().String(), "panic", r)
+					h.conn.Close()
+				}
+			}()
 			err := h.serve(srv)
 			if err != nil {
 				srv.Logger.Warn("Error on connection", "address", h.conn.RemoteAddr().String(), "err", err)
@@ -155,7 +161,26 @@ type cipIOSeqAccessData struct {
 // this listens on the eip udp port and handles incoming messages.
 // for each message that comes it it figures out which connection it belongs to and
 // dispatches it accordingly to the proper router endpoint.
+// serveUDP runs the UDP loop, restarting it if a malformed packet makes it
+// panic, so one bad packet cannot take the server down.
 func (srv *Server) serveUDP() error {
+	for {
+		panicked, err := func() (panicked bool, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					srv.Logger.Error("recovered from panic handling a UDP packet", "panic", r)
+					panicked = true
+				}
+			}()
+			return false, srv.serveUDPLoop()
+		}()
+		if !panicked {
+			return err
+		}
+	}
+}
+
+func (srv *Server) serveUDPLoop() error {
 	bufSize := 4096
 	for {
 		b := make([]byte, 4096)
@@ -201,6 +226,7 @@ func (srv *Server) serveUDP() error {
 				srv.Logger.Debug("couldn't find handler to handle IO message", "connection", io_info.ConnectionID)
 				continue
 			}
+			h.touch(time.Now())
 
 			tp, err := srv.Router.ResolveIO(h.Path)
 			if err != nil {
@@ -612,6 +638,7 @@ type msgEIPForwardCloseReply struct {
 
 // Connection Manager extended status for a connection path the target can't serve.
 const fwdOpenExtStatus_InvalidPathSegment uint16 = 0x0315
+const fwdOpenExtStatus_RPINotSupported uint16 = 0x0111
 
 // sendForwardOpenFailure rejects a Forward Open. The failure body has the same
 // layout as a Forward Close reply.
@@ -706,12 +733,16 @@ func (h *serverTCPHandler) largeForwardOpen(i CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("problem with fwd open parsing %w", err)
 	}
-	fwd_path := make([]byte, fwd_open.ConnPathSize*2)
+	fwd_path := make([]byte, int(fwd_open.ConnPathSize)*2)
 	err = i.DeSerialize(&fwd_path)
 	if err != nil {
 		return fmt.Errorf("problem with fwd open path parsing %w", err)
 	}
 	h.server.Logger.Debug("forward open msg", "open", fwd_open, "path", fwd_path)
+	if len(fwd_path) < 2 {
+		h.server.Logger.Warn("forward open: connection path too short", "path", fwd_path)
+		return h.sendForwardOpenFailure(fwd_open.Service, fwd_open.ConnectionSerialNumber, fwd_open.VendorID, fwd_open.OriginatorSerialNumber, fwdOpenExtStatus_InvalidPathSegment)
+	}
 	path := fwd_path[:2]
 
 	//preItem := msgPreItemData{Handle: 0, Timeout: 0}
@@ -772,8 +803,10 @@ func (h *serverTCPHandler) largeForwardOpen(i CIPItem) error {
 		ID:   fwd_open.ConnectionSerialNumber,
 		RPI:  time.Duration(fwd_open.TORPI) * time.Microsecond,
 		Path: path,
-		Open: true,
 	}
+	cipConnection.Timeout = connectionTimeout(time.Duration(fwd_open.OTRPI)*time.Microsecond, byte(fwd_open.Multiplier))
+	cipConnection.Open.Store(true)
+	cipConnection.touch(time.Now())
 
 	h.server.ConnMgr.Add(cipConnection)
 
@@ -791,7 +824,7 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 	if err != nil {
 		return fmt.Errorf("problem with fwd open parsing %w", err)
 	}
-	fwd_path := make([]byte, fwd_open.ConnPathSize*2)
+	fwd_path := make([]byte, int(fwd_open.ConnPathSize)*2)
 	err = i.DeSerialize(&fwd_path)
 	if err != nil {
 		return fmt.Errorf("problem with fwd open path parsing %w", err)
@@ -806,11 +839,19 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 	// then a "simple data segment" of some mystery data.
 
 	h.server.Logger.Debug("forward open msg", "open", fwd_open, "path", fwd_path)
+	if len(fwd_path) < 2 {
+		h.server.Logger.Warn("forward open: connection path too short", "path", fwd_path)
+		return h.sendForwardOpenFailure(fwd_open.Service, fwd_open.ConnectionSerialNumber, fwd_open.VendorID, fwd_open.OriginatorSerialNumber, fwdOpenExtStatus_InvalidPathSegment)
+	}
 	path := fwd_path[:2]
 
 	var ioh IOHandler
 	if fwd_open.TransportTrigger == 1 {
 		// this is a cyclic IO connection
+		if fwd_open.TORPI == 0 || fwd_open.OTRPI == 0 {
+			h.server.Logger.Warn("forward open: zero RPI", "ot_rpi", fwd_open.OTRPI, "to_rpi", fwd_open.TORPI)
+			return h.sendForwardOpenFailure(fwd_open.Service, fwd_open.ConnectionSerialNumber, fwd_open.VendorID, fwd_open.OriginatorSerialNumber, fwdOpenExtStatus_RPINotSupported)
+		}
 		ioh, err = h.server.Router.ResolveIO(path)
 		if err != nil {
 			h.server.Logger.Warn("forward open: no IO handler", "path", path)
@@ -870,8 +911,10 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 		ID:   fwd_open.ConnectionSerialNumber,
 		RPI:  time.Duration(fwd_open.TORPI) * time.Microsecond,
 		Path: path,
-		Open: true,
 	}
+	cipConnection.Timeout = connectionTimeout(time.Duration(fwd_open.OTRPI)*time.Microsecond, byte(fwd_open.Multiplier))
+	cipConnection.Open.Store(true)
+	cipConnection.touch(time.Now())
 
 	h.server.ConnMgr.Add(cipConnection)
 
@@ -883,9 +926,16 @@ func (h *serverTCPHandler) forwardOpen(i CIPItem) error {
 }
 
 func (h *serverTCPHandler) ioConnection(fwd_open msgEIPForwardOpen_Standard, tp IOHandler, conn *serverConnection) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.server.Logger.Error("recovered from panic in IO connection", "id", conn.ID, "panic", r)
+			_ = h.server.ConnMgr.CloseByOT(conn.OT)
+		}
+	}()
 	rpi := time.Duration(fwd_open.TORPI) * time.Microsecond
 	h.server.Logger.Info("IO Connection", "rpi", rpi)
 	t := time.NewTicker(rpi)
+	defer t.Stop()
 	seq := uint32(0)
 
 	// get the address to send the response back to, trim off the port number, and add the eip udp port number (2222) back on.
@@ -904,10 +954,14 @@ func (h *serverTCPHandler) ioConnection(fwd_open msgEIPForwardOpen_Standard, tp 
 	for {
 		seq++
 		<-t.C
-		if !conn.Open {
-			h.server.Logger.Warn("connection closed. no longer sending IO messages", "conn", *conn)
+		if !conn.Open.Load() {
+			h.server.Logger.Warn("connection closed. no longer sending IO messages", "id", conn.ID)
 			return
-
+		}
+		if conn.timedOut(time.Now()) {
+			h.server.Logger.Warn("IO connection timed out: nothing from the originator", "id", conn.ID, "timeout", conn.Timeout)
+			_ = h.server.ConnMgr.CloseByOT(conn.OT)
+			return
 		}
 
 		dat, err := tp.IORead()
