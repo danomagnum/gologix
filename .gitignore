@@ -1,3 +1,5 @@
 *.exe
 .vscode/*
 tests/test_config.json
+logixmcp
+*.ACD

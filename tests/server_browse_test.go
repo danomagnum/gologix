@@ -3,6 +3,7 @@ package gologix_tests
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -121,9 +122,10 @@ func TestServerConnectedGetAttrSingle(t *testing.T) {
 		t.Errorf("product name data % X, want % X", data, want)
 	}
 
-	hdr, _ = attrReply(99)
-	if hdr.Status != gologix.CIPStatus_AttributeNotSupported {
-		t.Errorf("unknown attribute status 0x%X, want 0x%X", hdr.Status, gologix.CIPStatus_AttributeNotSupported)
+	_, err := client.GetAttrSingle(gologix.CIPClass(gologix.CipObject_Identity), 1, 99)
+	var cipErr *gologix.CIPError
+	if !errors.As(err, &cipErr) || cipErr.Code != byte(gologix.CIPStatus_AttributeNotSupported) {
+		t.Errorf("unknown attribute: err = %v, want a CIPError with status 0x%X", err, gologix.CIPStatus_AttributeNotSupported)
 	}
 
 	// an error reply must leave the connection usable.
