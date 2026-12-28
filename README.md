@@ -8,7 +8,7 @@ It is modeled after pylogix with changes to make it usable in Go with a goal of 
 
 The `client` lets you read and write tag data to a logix PLC.  
 
-You can read/write single tags (atomic or UDT) with `Read` by providing a pointer to the equivalent go type and it will populate the data similar to the json library. You can also read multiple tags at once with `ReadMulti`, `ReadList`, and `ReadMap`.  You can likewise write with `Write`, `WritMulti`, and `WriteMap`.  If you don't know what tag you want, you can list all the tags in a controller with `ListAllTags` or programs with `ListAllPrograms`.  To do a custom message you can use `GenericCIPMessage`.  There are also a couple other features for advanced use.
+You can read/write single tags (atomic or UDT) with `Read` by providing a pointer to the equivalent go type and it will populate the data similar to the json library. You can also read multiple tags at once with `ReadMulti`, `ReadList`, and `ReadMap`.  You can likewise write with `Write`, `WritMulti`, and `WriteMap`.  If you don't know what tag you want, you can list all the tags in a controller with `ListAllTags` or programs with `ListAllPrograms`.  To do a custom message you can use `GenericCIPMessage`.  If you have the tag list but no matching go type, `ReadKnown` reads any tag in it into a map that matches the UDT definition in the controller.  There are also a couple other features for advanced use.
 
 There are examples for all these methods in the `examples`, `tests`, and `canned` folders. Here is an abridged version of the `/examples/SimpleRead` example. See the actual example for a more thorough description of what is going on.
 
@@ -79,6 +79,10 @@ func main() {
 	}
 }
 ```
+
+### Consumer
+
+The `consumer` package receives tags that a controller produces, without polling. See [its readme](consumer/readme.md) and the `/examples/Consume` example.
 
 ### Canned Functions
 
