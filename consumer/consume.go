@@ -196,6 +196,49 @@ func Consume[T any](ctx context.Context, client *client.Client, srv *server.Serv
 	})
 }
 
+// ConsumeKnown opens a consumed tag connection for a tag from the client's tag list and decodes every
+// packet of produced data using its type description, for when there is no go type for it. The maps
+// are the same as from KnownTag.ToMap.
+//
+//	err := client.ListAllTags(0)
+//	...
+//	sub, err := gologix.ConsumeKnown(ctx, client, srv, client.KnownTags["myproducedtag"], gologix.ConsumeOptions{})
+//
+// The size, and whether the tag starts with a CONNECTION_STATUS, come from the type description. The
+// tag list doesn't say which tags are produced: the controller rejects the connection if it isn't one.
+//
+// See ConsumeRaw for how the client, server, and context are used.
+func ConsumeKnown(ctx context.Context, client *client.Client, srv *server.Server, tag client.KnownTag, opts ConsumeOptions) (*Subscription[map[string]any], error) {
+	if tag.Parent != nil {
+		return nil, fmt.Errorf("consume %s: only controller scoped tags can be produced", tag.Name)
+	}
+	// Problems decoding a packet only get logged, so find out now if this type can be decoded at all.
+	size := tag.DataSize()
+	_, err := tag.ToMap(make([]byte, size))
+	if err != nil {
+		return nil, fmt.Errorf("consume %s: can't decode it: %w", tag.Name, err)
+	}
+	if opts.Size == 0 {
+		opts.Size = size
+	}
+	opts.ConnectionStatus = opts.ConnectionStatus || knownConnectionStatus(tag)
+	return consume(ctx, client, srv, tag.Name, opts, func(p ConsumedData) (map[string]any, error) {
+		return tag.ToMap(p.Data)
+	})
+}
+
+// knownConnectionStatus reports whether tag is a UDT whose first member is a CONNECTION_STATUS.
+func knownConnectionStatus(tag client.KnownTag) bool {
+	if tag.UDT == nil || len(tag.Array_Order) > 0 || len(tag.UDT.Members) == 0 || tag.UDT.Members[0].UDT == nil {
+		return false
+	}
+	switch tag.UDT.Members[0].UDT.Name {
+	case "CONNECTION_STATUS", "CONNECTION_STATUS_STRUCT": // the second one is from v20
+		return true
+	}
+	return false
+}
+
 // consumeCodec works out the wire size of T and how to decode it, using the same decoding as Read:
 // Unpack for structs (so packed BOOLs and alignment match), and a little endian binary read for
 // atomic types and arrays of them.
