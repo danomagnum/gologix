@@ -175,3 +175,56 @@ func checkProgress[T producedCounts](t *testing.T, what string, prev, cur T, str
 		t.Errorf("%s: D1 went from %d to %d, want it decreasing", what, p1, c1)
 	}
 }
+
+// TestConsumeKnown consumes the same tags using nothing but the controller's description of them.
+func TestConsumeKnown(t *testing.T) {
+	srv := gologix.NewServer(gologix.NewRouter())
+	go srv.ListenAndServe()
+	defer srv.Close()
+
+	tcs := getTestConfig()
+	for _, tc := range tcs.TagReadWriteTests {
+		t.Run(tc.PlcAddress, func(t *testing.T) {
+			client := gologix.NewClient(tc.PlcAddress)
+			err := client.Connect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Disconnect()
+			err = client.ListAllTags(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"testproduce", "testproducenoconnsts"} {
+				tag := client.KnownTags[name]
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				before, err := client.ReadKnown(tag)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sub, err := gologix.ConsumeKnown(ctx, client, srv, tag, gologix.ConsumeOptions{RPI: 50 * time.Millisecond})
+				if err != nil {
+					t.Fatal(err)
+				}
+				first, second := <-sub.C, <-sub.C
+				cancel()
+				<-sub.Done()
+				t.Logf("read %v, consumed %v and %v", before, first, second)
+				// the counter's name is in upper or lower case, depending on the PLC.
+				d0 := func(m map[string]any) int32 {
+					for _, k := range []string{"D0", "d0"} {
+						if v, ok := m[k].(int32); ok {
+							return v
+						}
+					}
+					t.Fatalf("%s: no D0 in %v", tag.Name, m)
+					return 0
+				}
+				if d0(first) < d0(before) || d0(second) <= d0(first) {
+					t.Errorf("%s: D0 went from %d to %d to %d, want it increasing", tag.Name, d0(before), d0(first), d0(second))
+				}
+			}
+		})
+	}
+}

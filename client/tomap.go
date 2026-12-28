@@ -2,9 +2,11 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/danomagnum/gologix/eip"
@@ -48,6 +50,49 @@ func (t KnownTag) ToMap(data []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("tag %s: %w", t.Name, err)
 	}
 	return map[string]any{t.Name: v}, nil
+}
+
+// ReadKnown reads a tag from the tag list and decodes it using its type description, for when there is
+// no go type for it.  The map is the same as from KnownTag.ToMap.
+//
+//	err := client.ListAllTags(0)
+//	...
+//	m, err := client.ReadKnown(client.KnownTags["myudt"]) // the keys are lower case
+//	...
+//	speed := m["Speed"].(float32)
+//
+// Structures have to fit in a single reply.
+func (client *Client) ReadKnown(tag KnownTag) (map[string]any, error) {
+	return client.ReadKnownWithContext(context.Background(), tag)
+}
+
+// ReadKnownWithContext is ReadKnown with a caller-supplied context.
+func (client *Client) ReadKnownWithContext(ctx context.Context, tag KnownTag) (map[string]any, error) {
+	elements := tag.elements()
+	if elements < 1 || elements > math.MaxUint16 {
+		return nil, fmt.Errorf("can't read %d elements of tag %s", elements, tag.Name)
+	}
+	v, err := client.ReadSingleWithContext(ctx, tag.Name, eip.CIPTypeUnknown, uint16(elements))
+	if err != nil {
+		return nil, err
+	}
+	if data, ok := v.([]byte); ok { // a structure
+		return tag.ToMap(data)
+	}
+
+	// Atomic values are already decoded, but not into the types ToMap promises for arrays.
+	values, ok := v.([]any)
+	if !ok {
+		values = []any{v}
+	}
+	var data bytes.Buffer
+	for _, v := range values {
+		err = binary.Write(&data, binary.LittleEndian, v)
+		if err != nil {
+			return nil, fmt.Errorf("tag %s: %w", tag.Name, err)
+		}
+	}
+	return tag.ToMap(data.Bytes())
 }
 
 // DataSize is how many bytes of data the whole tag has, including every element of an array.
@@ -146,9 +191,6 @@ func decodeOne(typ eip.CIPType, udt *UDTDescriptor, data []byte) (any, error) {
 	}
 	if len(data) < size {
 		return nil, errShortData
-	}
-	if typ == eip.CIPTypeULINT { // ReadValue doesn't have this one
-		return binary.LittleEndian.Uint64(data), nil
 	}
 	return eip.ReadValue(typ, bytes.NewReader(data[:size]))
 }

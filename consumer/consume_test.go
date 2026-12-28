@@ -765,3 +765,83 @@ func TestConsumeConnParams(t *testing.T) {
 		t.Errorf("got 0x%04X, want 0x480E", got)
 	}
 }
+
+// knownTestTag is TestProduce as the tag list describes it, with the status type under the given name.
+func knownTestTag(statusType string) client.KnownTag {
+	status := client.UDTDescriptor{Name: statusType, Members: make([]client.UDTMemberDescriptor, 1)}
+	status.Info.SizeBytes = 4
+	status.Members[0].Name = "RunMode"
+	status.Members[0].Info.Type = uint16(eip.CIPTypeBOOL)
+
+	udt := client.UDTDescriptor{Name: "TestProduce", Members: make([]client.UDTMemberDescriptor, 2)}
+	udt.Info.SizeBytes = 8
+	udt.Members[0].Name = "Status"
+	udt.Members[0].Info.Type = 0x8F76
+	udt.Members[0].UDT = &status
+	udt.Members[1].Name = "D0"
+	udt.Members[1].Info.Type = uint16(eip.CIPTypeDINT)
+	udt.Members[1].Info.Offset = 4
+	return client.KnownTag{Name: "Produced", Info: client.TagInfo{Type: 0x68, TypeInfo: 0x88}, UDT: &udt}
+}
+
+func TestConsumeKnownReceivesMaps(t *testing.T) {
+	f := newConsumeFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub, err := ConsumeKnown(ctx, f.client, f.consumer, knownTestTag("CONNECTION_STATUS"), f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.produce(t, sub.toID, 1, []byte{1, 0, 0, 0, 42, 0, 0, 0})
+	want := map[string]any{"Status": map[string]any{"RunMode": true}, "D0": int32(42)}
+	if got := recvValue(t, sub); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	cancel()
+	waitClosed(t, sub)
+}
+
+func TestConsumeKnownPathFollowsConnectionStatus(t *testing.T) {
+	plain := client.KnownTag{Name: "Produced", Info: client.TagInfo{Type: eip.CIPTypeDINT}}
+	for _, tt := range []struct {
+		name    string
+		tag     client.KnownTag
+		ioClass bool
+	}{
+		{"v35", knownTestTag("CONNECTION_STATUS"), true},
+		{"v20", knownTestTag("CONNECTION_STATUS_STRUCT"), true},
+		{"other UDT first", knownTestTag("SomethingElse"), false},
+		{"atomic", plain, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prod, srv, c, opts := fakeConsumeSetup(t, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sub, err := ConsumeKnown(ctx, c, srv, tt.tag, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			waitClosed(t, sub)
+			checkOpenedWith(t, prod, tt.ioClass)
+		})
+	}
+}
+
+func TestConsumeKnownRefusesWhatCannotWork(t *testing.T) {
+	program := knownTestTag("CONNECTION_STATUS")
+	program.Parent = &client.KnownProgram{Name: "Main"}
+	noType := knownTestTag("CONNECTION_STATUS")
+	noType.UDT = nil
+	noMemberType := knownTestTag("CONNECTION_STATUS")
+	noMemberType.UDT.Members[0].UDT = nil
+	for name, tag := range map[string]client.KnownTag{"program tag": program, "no type": noType, "no member type": noMemberType} {
+		prod, srv, c, opts := fakeConsumeSetup(t, nil)
+		if _, err := ConsumeKnown(context.Background(), c, srv, tag, opts); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if opens, _ := prod.paths(); len(opens) != 0 {
+			t.Errorf("%s: still asked the controller", name)
+		}
+	}
+}

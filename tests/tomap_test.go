@@ -1,14 +1,77 @@
 package gologix_tests
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/danomagnum/gologix"
 )
+
+// TestClientReadKnown reads every tag in each test PLC, and checks some that have a fixed type.
+func TestClientReadKnown(t *testing.T) {
+	tcs := getTestConfig()
+	for _, tc := range tcs.TagReadWriteTests {
+		t.Run(tc.PlcAddress, func(t *testing.T) {
+			client := gologix.NewClient(tc.PlcAddress)
+			client.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+			err := client.Connect()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Disconnect()
+			err = client.ListAllTags(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read, refused := 0, 0
+			for _, tag := range client.KnownTags {
+				m, err := client.ReadKnown(tag)
+				if err != nil {
+					var status gologix.CIPStatusError
+					if errors.As(err, &status) || strings.Contains(err.Error(), "partial transfer") {
+						refused++ // some builtin types can't be read as a whole, or it's too big
+						continue
+					}
+					t.Errorf("%s: %v", tag.Name, err)
+					continue
+				}
+				if len(m) == 0 {
+					t.Errorf("%s: no values", tag.Name)
+				}
+				read++
+			}
+			t.Logf("read %d tags, %d could not be read", read, refused)
+			if read == 0 {
+				t.Error("didn't read anything")
+			}
+
+			const prefix = "program:gologix_tests."
+			for name, want := range map[string]any{
+				"ReadDint": int32(0), "ReadDints": []int32{}, "ReadReals": []float32{}, "ReadBool": false,
+				"BoolArray64": []bool{}, "ReadString": "", "ReadStrings": []string{}, "ReadUDTs": []map[string]any{},
+			} {
+				tag := client.KnownTags[strings.ToLower(prefix+name)]
+				m, err := client.ReadKnown(tag)
+				if err != nil && strings.Contains(err.Error(), "partial transfer") {
+					t.Logf("%s doesn't fit in one packet", name) // on older controllers
+					continue
+				}
+				if err != nil {
+					t.Errorf("%s: %v", name, err)
+					continue
+				}
+				if got := m[tag.Name]; reflect.TypeOf(got) != reflect.TypeOf(want) {
+					t.Errorf("%s is a %T, want %T", name, got, want)
+				}
+			}
+		})
+	}
+}
 
 // TestKnownTagToMap reads every UDT tag in each test PLC as raw data, and checks what ToMap makes of it
 // against reading the members one by one.

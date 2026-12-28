@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/danomagnum/gologix/eip"
 )
@@ -144,5 +145,61 @@ func TestKnownTagToMapWithoutDescription(t *testing.T) {
 	tag.UDT = udt("Outer", 4, member("Inner", 0x8123, 0, 0, nil))
 	if _, err := tag.ToMap(make([]byte, 100)); err == nil {
 		t.Error("no error for a UDT member without its type")
+	}
+}
+
+func TestReadKnown(t *testing.T) {
+	inner := udt("Pair", 8, member("A", 0xC4, 0, 0, nil), member("B", 0xCA, 0, 4, nil))
+	pair := []byte{0x34, 0x12, 7, 0, 0, 0, 0, 0, 0xC0, 0x3F} // the first two are the structure handle
+	tests := []struct {
+		name     string
+		tag      KnownTag
+		typ      eip.CIPType
+		data     []byte
+		elements uint16
+		want     map[string]any
+	}{
+		{"UDT", KnownTag{Info: TagInfo{Type: 0x23, TypeInfo: 0x81}, UDT: inner}, eip.CIPTypeStruct, pair, 1,
+			map[string]any{"A": int32(7), "B": float32(1.5)}},
+		{"UDT array", KnownTag{Info: TagInfo{Type: 0x23, TypeInfo: 0xA1}, UDT: inner, Array_Order: []int{1}}, eip.CIPTypeStruct, pair, 1,
+			map[string]any{"Test": []map[string]any{{"A": int32(7), "B": float32(1.5)}}}},
+		{"atomic", KnownTag{Info: TagInfo{Type: eip.CIPTypeINT}}, eip.CIPTypeINT, []byte{0xFF, 0xFF}, 1,
+			map[string]any{"Test": int16(-1)}},
+		{"ULINT", KnownTag{Info: TagInfo{Type: eip.CIPTypeULINT}}, eip.CIPTypeULINT, []byte{1, 0, 0, 0, 0, 0, 0, 0x80}, 1,
+			map[string]any{"Test": uint64(1<<63 | 1)}},
+		{"atomic array", KnownTag{Info: TagInfo{Type: eip.CIPTypeSINT}, Array_Order: []int{3, 2}}, eip.CIPTypeSINT, []byte{1, 2, 3, 4, 5, 0xFF}, 6,
+			map[string]any{"Test": []int8{1, 2, 3, 4, 5, -1}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, fs := newFakeCIPClient(t)
+			tt.tag.Name = "Test"
+			type result struct {
+				m   map[string]any
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				m, err := client.ReadKnown(tt.tag)
+				done <- result{m, err}
+			}()
+			req := fs.awaitRequest(time.Second)
+			if req.elements != tt.elements {
+				t.Errorf("asked for %d elements, want %d", req.elements, tt.elements)
+			}
+			fs.replyConnectedRead(eip.CIPService_Read, req.seq, 0, tt.typ, tt.data)
+			r := <-done
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if !reflect.DeepEqual(r.m, tt.want) {
+				t.Errorf("got %#v, want %#v", r.m, tt.want)
+			}
+		})
+	}
+
+	client, _ := newFakeCIPClient(t)
+	if _, err := client.ReadKnown(KnownTag{Name: "Big", Info: TagInfo{Type: eip.CIPTypeDINT}, Array_Order: []int{70000}}); err == nil {
+		t.Error("no error for more elements than fit in a request")
 	}
 }

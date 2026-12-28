@@ -406,6 +406,11 @@ func Consume[T any](ctx context.Context, c *Client, srv *Server, tag string, opt
 	return consumer.Consume[T](ctx, c, srv, tag, opts)
 }
 
+// ConsumeKnown is consumer.ConsumeKnown.
+func ConsumeKnown(ctx context.Context, c *Client, srv *Server, tag KnownTag, opts ConsumeOptions) (*Subscription[map[string]any], error) {
+	return consumer.ConsumeKnown(ctx, c, srv, tag, opts)
+}
+
 // ConsumeRaw is consumer.ConsumeRaw.
 func ConsumeRaw(ctx context.Context, c *Client, srv *Server, tag string, size int, opts ConsumeOptions) (*Subscription[ConsumedData], error) {
 	return consumer.ConsumeRaw(ctx, c, srv, tag, size, opts)
