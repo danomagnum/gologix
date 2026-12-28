@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -141,12 +142,6 @@ func (client *Client) GetTemplateInstanceAttrWithContext(ctx context.Context, st
 	return result, nil
 }
 
-type msgMemberInfoHdr struct {
-	SequenceCount uint16
-	Service       eip.CIPService
-	Reserved      byte
-	Status        uint16
-}
 type msgMemberInfo struct {
 	Info   uint16
 	Type   uint16
@@ -179,74 +174,11 @@ func (client *Client) ListMembersWithContext(ctx context.Context, str_instance u
 		return UDTDescriptor{}, fmt.Errorf("couldn't get template info. %w", err)
 	}
 
-	reqitems := make([]eip.CIPItem, 2)
-	//reqitems[0] = cipItem{Header: CIPItemHeader{ID: CIPItem_Null}}
-	reqitems[0] = eip.NewItem(eip.CIPItem_ConnectionAddress, &client.OTNetworkConnectionID)
-
-	p, err := eip.Serialize(
-		eip.CipObject_Template, eip.CIPInstance(str_instance),
-		//cipObject_Symbol, cipInstance(start_instance),
-	)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("couldn't build path. %w", err)
-	}
-
-	readmsg := eip.MsgCIPConnectedServiceReq{
-		SequenceCount: uint16(sequencer()),
-		Service:       eip.CIPService_Read,
-		PathLength:    byte(p.Len() / 2),
-	}
-
-	reqitems[1] = eip.NewItem(eip.CIPItem_ConnectedData, readmsg)
-	err = reqitems[1].Serialize(p.Bytes())
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("problem serializing path: %w", err)
-	}
-	start_offset := uint32(0)
-	read_length := uint16(template_info.SizeWords*4 - 23)
-	err = reqitems[1].Serialize(start_offset)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("problem serializing item start offset: %w", err)
-	}
-	err = reqitems[1].Serialize(read_length)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("problem serializing item read length: %w", err)
-	}
-
-	itemdata, err := eip.SerializeItems(reqitems)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("problem serializing item data: %w", err)
-	}
-	hdr, data, err := client.send_recv_data(ctx, eip.CIPCommandSendUnitData, itemdata)
+	raw, err := client.readTemplate(ctx, str_instance, template_info)
 	if err != nil {
 		return UDTDescriptor{}, err
 	}
-	if err := hdr.StatusError(); err != nil {
-		return UDTDescriptor{}, err
-	}
-	//data_hdr := ListInstanceHeader{}
-	//binary.Read(data, binary.LittleEndian, &data_hdr)
-
-	// first six bytes are zero.
-	padding := make([]byte, 6)
-	_, err = data.Read(padding)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("couldn't read padding. %w", err)
-	}
-
-	resp_items, err := eip.ReadItems(data)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("couldn't parse items. %w", err)
-	}
-
-	// get ready to read tag info from item 1 data
-	data2 := bytes.NewBuffer(resp_items[1].Data)
-
-	mihdr := msgMemberInfoHdr{}
-	err = binary.Read(data2, binary.LittleEndian, &mihdr)
-	if err != nil {
-		return UDTDescriptor{}, fmt.Errorf("couldn't read member info header. %w", err)
-	}
+	data2 := bytes.NewBuffer(raw)
 
 	memberInfos := make([]msgMemberInfo, template_info.MemberCount)
 	err = binary.Read(data2, binary.LittleEndian, &memberInfos)
@@ -279,7 +211,7 @@ func (client *Client) ListMembersWithContext(ctx context.Context, str_instance u
 		id := descriptor.Members[i].Template_ID()
 		if id != 0 {
 			// this is a UDT
-			d2, err := client.ListMembers(uint32(descriptor.Members[i].Template_ID()))
+			d2, err := client.ListMembersWithContext(ctx, uint32(descriptor.Members[i].Template_ID()))
 			if err == nil {
 				descriptor.Members[i].UDT = &d2
 			} else {
@@ -290,6 +222,36 @@ func (client *Client) ListMembersWithContext(ctx context.Context, str_instance u
 
 	client.KnownTypesByID[str_instance] = descriptor
 	return descriptor, nil
+}
+
+// readTemplate reads the definition of a structure: the info of every member, then the name of the
+// structure and of every member.
+func (client *Client) readTemplate(ctx context.Context, str_instance uint32, info msgGetTemplateAttrListResponse) ([]byte, error) {
+	path, err := eip.Serialize(eip.CipObject_Template, eip.CIPInstance(str_instance))
+	if err != nil {
+		return nil, fmt.Errorf("couldn't build path. %w", err)
+	}
+	// Subtracting 23 is the usual formula, but on v20 that cuts off the end of the last member's name.
+	size := int(info.SizeWords)*4 - 20
+	raw := make([]byte, 0, max(size, 0))
+	for len(raw) < size {
+		request := binary.LittleEndian.AppendUint32(nil, uint32(len(raw)))
+		request = binary.LittleEndian.AppendUint16(request, uint16(min(size-len(raw), 0xFFFF)))
+		item, err := client.GenericCIPMessageWithContext(ctx, eip.CIPService_Read, path.Bytes(), request)
+		if err != nil {
+			// A partial transfer is normal if it doesn't fit in one packet.  Ask for the rest.
+			var status eip.CIPStatusError
+			if item == nil || !errors.As(err, &status) || status.Status != eip.CIPStatus_PartialTransfer {
+				return nil, fmt.Errorf("couldn't read template. %w", err)
+			}
+		}
+		part := item.Data[item.Pos:]
+		if len(part) == 0 {
+			return nil, fmt.Errorf("couldn't read template. got %d of %d bytes", len(raw), size)
+		}
+		raw = append(raw, part...)
+	}
+	return raw, nil
 }
 
 // cleanTemplateName strips the null terminator and any ";n..." suffix from a

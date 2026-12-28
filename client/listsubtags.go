@@ -144,6 +144,15 @@ func (client *Client) ListSubTagsWithContext(ctx context.Context, Program *Known
 		if !isValidTag(string(newtag_bytes), *tag_ftr) {
 			continue
 		}
+		if id := tag_ftr.Template_ID(); id != 0 {
+			u, err := client.ListMembersWithContext(ctx, uint32(id))
+			if err != nil {
+				client.Logger.Error("problem reading member list", "tag", newtag_name, "template ID", id, "error", err)
+			} else {
+				kt.UDT = &u
+				client.KnownTypes[u.Name] = u
+			}
+		}
 		client.KnownTags[strings.ToLower(newtag_name)] = kt
 		new_kts = append(new_kts, kt)
 
